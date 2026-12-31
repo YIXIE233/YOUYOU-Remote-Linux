@@ -879,7 +879,7 @@ void Client::beginExit(SuperScreenExit::PostAction action,const Json &data) {
     const bool sound=data.contains("restoreSound") && data.at("restoreSound")==true &&
         data.contains("deviceId") && data.at("deviceId").is_string();
     const int type=screenType(sourceScreens_,activeScreenId_);
-    exitingSuperScreen_=SuperScreenExit{0,generation_,monotonicMs()+1500,action,sound,
+    exitingSuperScreen_=SuperScreenExit{0,generation_,monotonicMs()+3500,action,sound,
         sound?data.at("deviceId").get<std::string>():std::string{},type==2};
     if(!superScreenState_.needsSuperScreenQuit(type)){
         finishExit(ExitResult::NoSuperScreen);return;

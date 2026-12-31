@@ -50,11 +50,11 @@ static void uncertainEnter() {
     state.rejected(4);
     assert(state.needsSuperScreenQuit(0));
 
-    SuperScreenExit exit{8,3,1500,Action::Disconnect,false,"",false};
+    SuperScreenExit exit{8,3,3500,Action::Disconnect,false,"",false};
     assert(exit.screens(2,2)==Result::Waiting && exit.screens(3,0)==Result::Waiting);
     assert(exit.ack(3,7,false)==Result::Waiting && exit.screens(3,0)==Result::Waiting);
     auto noAck=exit;
-    assert(noAck.tick(1500)==Result::Timeout);
+    assert(noAck.tick(3500)==Result::Timeout);
     assert(exit.ack(3,8,false)==Result::Waiting);
     assert(exit.screens(3,0)==Result::Confirmed);
     auto observed=noAck;
@@ -71,8 +71,9 @@ static void uncertainEnter() {
 }
 
 static void recovery() {
-    const SuperScreenExit start{8,3,1500,Action::Disconnect,true,"pc",true};
+    const SuperScreenExit start{8,3,3500,Action::Disconnect,true,"pc",true};
     auto known=start;
+    assert(known.tick(1640)==Result::Waiting); // Observed Windows DXGI display switch.
     assert(known.screens(3,0)==Result::Confirmed);
     auto exit=start;
     assert(std::string_view(exitRecoveryNotice(Result::Unavailable))=="电脑屏幕恢复未确认，请检查电脑显示");
@@ -82,11 +83,11 @@ static void recovery() {
 
     exit=start;
     assert(exit.ack(3,8,false)==Result::Waiting && exit.acknowledged);
-    assert(exit.tick(1499)==Result::Waiting);
+    assert(exit.tick(3499)==Result::Waiting);
     assert(exit.screens(3,0)==Result::Confirmed);
     exit=start;
     assert(exit.ack(3,8,false)==Result::Waiting);
-    assert(exit.tick(1500)==Result::AckNoScreens);
+    assert(exit.tick(3500)==Result::AckNoScreens);
     assert(std::string_view(exitRecoveryNotice(Result::AckNoScreens))=="电脑屏幕恢复未确认，请检查电脑显示");
 
     exit=start;
@@ -94,7 +95,7 @@ static void recovery() {
     assert(std::string_view(exitRecoveryNotice(Result::Failed))=="电脑屏幕恢复失败，请检查电脑显示");
     exit=start;
     exit.repeat(Action::Disconnect);
-    assert(exit.postAction==Action::Disconnect && exit.deadline==1500 && exit.requestId==8);
+    assert(exit.postAction==Action::Disconnect && exit.deadline==3500 && exit.requestId==8);
     exit.repeat(Action::Logout);
     exit.repeat(Action::Disconnect);
     assert(exit.postAction==Action::Logout && exit.restoreSound && exit.restoreSoundDeviceId=="pc");
@@ -102,7 +103,7 @@ static void recovery() {
     ++exit.generation;
     assert(exit.ack(3,8,true)==Result::Waiting && exit.ack(3,8,false)==Result::Waiting);
     assert(!exit.acknowledged && exit.screens(3,0)==Result::Waiting);
-    assert(exit.tick(1499)==Result::Waiting && exit.tick(1500)==Result::Timeout);
+    assert(exit.tick(3499)==Result::Waiting && exit.tick(3500)==Result::Timeout);
     assert(std::string_view(exitRecoveryNotice(Result::Timeout))=="电脑屏幕恢复未确认，请检查电脑显示");
 }
 

@@ -183,7 +183,7 @@ fn disconnect(core: &Core) -> String {
     if let Err(e) = core.command("disconnect", &json!({"restoreSound": false, "deviceId": device})) {
         return format!("断开请求发送失败，{e}");
     }
-    let deadline = Instant::now() + Duration::from_millis(3500);
+    let deadline = Instant::now() + Duration::from_millis(5500);
     loop {
         let s = core.snapshot();
         if disconnected(&s) {
