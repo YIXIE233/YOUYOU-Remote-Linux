@@ -288,12 +288,22 @@ mod sdl {
             Self::new(std::env::var("YY_CLIPBOARD").ok().as_deref())
         }
 
-        pub fn prepare_paste(&mut self, core: &Core, screen: &Screen, key: Scancode, mods: Mod) -> bool {
+        pub fn prepare_paste(
+            &mut self, core: &Core, screen: &Screen, key: Scancode, mods: Mod, emit: impl FnMut(i32, bool),
+        ) -> bool {
             if !self.enabled || !paste_key(key, mods) {
                 return false;
             }
-            self.event(core, screen);
+            let state = core.snapshot();
+            self.refresh_for_paste(&state, emit, |c| c.refresh(core, screen, &state, true));
             true
+        }
+
+        fn refresh_for_paste(&mut self, state: &Value, emit: impl FnMut(i32, bool), refresh: impl FnOnce(&mut Self)) {
+            // Drop stale chords on reconnect, then finish any current chord so local uploads can resume.
+            self.sync_state(state);
+            self.flush_paste(emit);
+            refresh(self);
         }
 
         fn sync_state(&mut self, state: &Value) {
@@ -327,6 +337,10 @@ mod sdl {
                 return;
             }
             self.sync_state(state);
+            self.refresh(core, screen, state, event);
+        }
+
+        fn refresh(&mut self, core: &Core, screen: &Screen, state: &Value, event: bool) {
             if self.generation == 0 {
                 return;
             }
@@ -351,12 +365,63 @@ mod sdl {
                 |s| clipboard.set_clipboard_text(s).is_ok(),
                 |id, ok| ack(core, id, ok),
             ) {
-                let data = json!({"text": text, "generation": self.generation, "syncSeq": self.sync_seq});
-                if !ready || core.command("clipboard-set", &data).is_err() {
-                    self.read_on_ready = !ready;
-                    self.sync_deadline = None;
-                }
+                self.upload(text, ready, |name, data| core.command(name, data));
             }
+        }
+
+        fn upload(&mut self, text: String, ready: bool, command: impl FnOnce(&str, &Value) -> std::io::Result<()>) {
+            let data = json!({"text": text, "generation": self.generation, "syncSeq": self.sync_seq});
+            if !ready || command("clipboard-set", &data).is_err() {
+                self.read_on_ready = !ready;
+                self.sync_deadline = None;
+            }
+        }
+    }
+
+    #[test]
+    fn back_to_back_paste_uploads_new_copy_between_chords() {
+        for (key, modifier, ack) in [(86, 0xa2, true), (45, 0xa1, false)] {
+            let mut state = Clipboard::new(None);
+            state.session(1);
+            state.local("baseline");
+            let mut keys = Vec::new();
+            state.key(modifier, true, false, |k, down| keys.push((k, down)));
+            assert!(state.local("A"));
+            state.key(key, true, true, |_, _| panic!());
+            state.key(key, false, false, |_, _| panic!());
+            assert!(!state.local("B") && state.deferred);
+
+            let mut sent = None;
+            let snapshot = json!({"streamGeneration": 1, "clipboardSyncSeq": 1, "clipboardSyncStatus": 1});
+            state.refresh_for_paste(&snapshot, |k, down| keys.push((k, down)), |state| {
+                let upload = state.exchange(
+                    std::iter::empty(), true, true, || Some("B".into()), |_| panic!(), |_, _| panic!(),
+                );
+                if let Some(text) = upload {
+                    state.upload(text, true, |name, data| {
+                        assert_eq!(name, "clipboard-set");
+                        sent = Some(data.clone());
+                        Ok(())
+                    });
+                }
+            });
+            assert_eq!(sent, Some(json!({"text": "B", "generation": 1, "syncSeq": 2})));
+            assert_eq!(keys, [(modifier, true), (key, true), (key, false)]);
+            state.key(key, true, true, |_, _| panic!("early paste"));
+            state.key(key, false, false, |_, _| panic!());
+            state.key(modifier, false, false, |_, _| panic!());
+            let deadline = state.held.as_ref().unwrap().deadline;
+            let before = deadline - Duration::from_millis(1);
+            state.sync_result(1, 2, before);
+            state.poll_paste(before, |_, _| panic!("stale ACK"));
+            if ack {
+                state.sync_result(2, 2, before);
+            }
+            state.poll_paste(if ack { before } else { deadline }, |k, down| keys.push((k, down)));
+            assert_eq!(keys, [
+                (modifier, true), (key, true), (key, false), (key, true), (key, false), (modifier, false),
+            ]);
+            state.poll_paste(deadline, |_, _| panic!("duplicate paste"));
         }
     }
 }

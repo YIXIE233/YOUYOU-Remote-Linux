@@ -749,7 +749,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                         if !input.key(key, down) {
                             continue;
                         }
-                        let paste = down && clipboard.prepare_paste(core, screen, s, keymod);
+                        let paste = down && clipboard.prepare_paste(core, screen, s, keymod, send_key);
                         clipboard.key(key, down, paste, send_key);
                     }
                 }
