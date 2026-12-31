@@ -35,7 +35,7 @@ enum Field {
 const BAR: f32 = 72.0;
 const MARGIN: f32 = 40.0;
 const FPS: [u64; 5] = [30, 60, 120, 144, 164];
-const MBPS: [u64; 9] = [0, 4, 6, 8, 20, 40, 60, 80, 100];
+const MBPS: [u64; 2] = [0, 8];
 
 struct Lobby {
     page: Page,
@@ -88,7 +88,8 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
                     }
                     continue;
                 }
-                Event::Window { win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
+                e if crate::display_event(e) => {
+                    screen.refresh_display_metrics()?;
                     drawable = screen.geometry(prefs.scale()).1;
                     screen.ui.dirty = true;
                 }
@@ -173,10 +174,8 @@ fn valid_size(w: u32, h: u32) -> bool {
 }
 
 /// Stream sizes offered for a `w`×`h` landscape panel: its own aspect at 100,
-/// 75 and 50 %, then the 16:9 sizes hosts encode natively.
+/// 75 and 50 %, then common 16:10 and 16:9 host sizes.
 fn presets(w: u32, h: u32) -> Vec<(String, u32, u32)> {
-    // Fractional Wayland scales (e.g. 2.25x on 2944x1840) can make SDL report 2945x1841 -> 2946x1842.
-    let (w, h) = if (2944..=2948).contains(&w) && (1840..=1844).contains(&h) { (2944, 1840) } else { (w, h) };
     let even = |v: f32| (v / 2.0).round() as u32 * 2;
     let mut out: Vec<(String, u32, u32)> = [("原生", 1.0), ("75%", 0.75), ("50%", 0.5)]
         .into_iter()
@@ -205,6 +204,11 @@ fn apply(core: &Core, s: &mut Value, change: impl FnOnce(&mut Value)) {
             s[to] = q[from].clone();
         }
     }
+}
+
+/// Leave both chips unselected for a saved custom cap outside the presets.
+fn bitrate_choice(s: &Value) -> Option<usize> {
+    if s["quality"] == 6 { MBPS.iter().position(|m| s["maxBitrateMbps"] == *m) } else { Some(0) }
 }
 
 /// "2280×1428 · 120 帧 · H.265 · 专用桌面"
@@ -513,8 +517,7 @@ impl Lobby {
 
         row(ui, y, "码率上限");
         let labels: Vec<String> = MBPS.iter().map(|&m| if m == 0 { "自动".into() } else { format!("{m} Mbps") }).collect();
-        let chosen = if s["quality"] == 6 { MBPS.iter().position(|m| s["maxBitrateMbps"] == *m) } else { Some(0) };
-        let (pick, used) = ui.chips("mbps", x, y, width, &labels, chosen);
+        let (pick, used) = ui.chips("mbps", x, y, width, &labels, bitrate_choice(s));
         if let Some(i) = pick {
             // 3 is upstream's default preset; 6 is its custom bitrate.
             apply(core, s, |q| (q["quality"], q["max_bitrate_mbps"]) = ((if MBPS[i] == 0 { 3 } else { 6 }).into(), MBPS[i].into()));
@@ -659,15 +662,31 @@ mod tests {
     use super::*;
     #[test]
     fn native_preset_uses_captured_desktop_at_any_window_size() {
-        for panel in [(2944, 1840), (2946, 1842), (2948, 1844)] {
-            for (window, drawable) in [((1308, 818), panel), ((1280, 800), (2880, 1800)), ((640, 400), (1440, 900))] {
-                let (_, _, (w, _)) = crate::ui::metrics(window, drawable, 150);
-                assert!(w < 900.0);
-                let sizes = presets(panel.0, panel.1);
-                assert_eq!(sizes[0], ("原生 · 2944×1840".into(), 2944, 1840));
-                assert_eq!((sizes[1].1, sizes[1].2), (2208, 1380));
-            }
+        let panel = (2944, 1840);
+        for (window, drawable) in [((1308, 818), (2946, 1842)), ((1280, 800), (2880, 1800)), ((640, 400), (1440, 900))] {
+            let (_, _, (w, _)) = crate::ui::metrics(window, drawable, 1.0, 150);
+            assert!(w < 900.0);
+            let sizes = presets(panel.0, panel.1);
+            assert_eq!(sizes[0], ("原生 · 2944×1840".into(), 2944, 1840));
+            assert_eq!((sizes[1].1, sizes[1].2), (2208, 1380));
         }
+    }
+
+    #[test]
+    fn bitrate_presets_preserve_legacy_caps_until_changed() {
+        assert_eq!(MBPS, [0, 8]);
+        let prefs = Prefs::from_ini("desktop=0\n");
+        let mut s = json!({"width":1920, "height":1080, "fps":60, "hevc":true, "quality":6, "maxBitrateMbps":8});
+        assert_eq!(bitrate_choice(&s), Some(1));
+        assert_eq!(summary(&s, &prefs), "1920×1080 · 60 帧 · H.265 · 8 Mbps");
+        for cap in [4, 6, 20, 40, 60, 80, 100] {
+            s["maxBitrateMbps"] = cap.into();
+            assert_eq!(bitrate_choice(&s), None);
+            assert!(summary(&s, &prefs).ends_with(&format!(" · {cap} Mbps")));
+        }
+        s["quality"] = 3.into();
+        assert_eq!(bitrate_choice(&s), Some(0));
+        assert!(!summary(&s, &prefs).contains("Mbps"));
     }
 
     #[test]
@@ -710,9 +729,7 @@ mod tests {
     fn panel_presets() {
         let p: Vec<_> = presets(3040, 1904).into_iter().map(|p| (p.1, p.2)).collect();
         assert_eq!(p, [(3040, 1904), (2280, 1428), (1520, 952), (2560, 1600), (1920, 1080), (2560, 1440)]);
-        // fractional 2.25x on TB375FC reports 2946x1842 -> snaps to exact 2944x1840
-        let tb: Vec<_> = presets(2946, 1842).into_iter().map(|p| (p.1, p.2)).collect();
-        assert_eq!(tb[0], (2944, 1840));
+        assert_eq!(presets(2946, 1842)[0], ("原生 · 2946×1842".into(), 2946, 1842));
         // a 4K panel: native is over the 4096x2160 limit, 1920x1080 is its 50 %
         let p: Vec<_> = presets(3840, 2400).into_iter().map(|p| (p.1, p.2)).collect();
         assert_eq!(p, [(2880, 1800), (1920, 1200), (2560, 1600), (1920, 1080), (2560, 1440)]);
