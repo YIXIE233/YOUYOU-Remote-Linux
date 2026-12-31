@@ -532,7 +532,13 @@ void Client::post(std::string type, Json data, uint64_t generation) {
     inbox_->cv.notify_one();
 }
 void Client::command(const std::string &name, Json data) {
-    if (name == "disconnect" || name == "logout" || name == "cancel" || name == "sms-open" || name == "login")
+    if (name == "disconnect" || name == "logout" || name == "cancel") {
+        // A reconnect between peers already has an empty activeDeviceId. Publish
+        // the queued exit before the caller polls, even in that interval.
+        std::lock_guard lock(stateMutex_);
+        state_.exiting=true;
+        cancel_=true;
+    } else if (name == "sms-open" || name == "login")
         cancel_ = true;
     if (isPeerInputCommand(name)) {
         if (tryEnqueuePeerInput(inbox_->mutex, inbox_->inputAdmission, inbox_->events,
@@ -565,6 +571,10 @@ void Client::run() {
             drainEvents();
             if (stop_)
                 break;
+            if(exitingSuperScreen_) {
+                finishExit(exitingSuperScreen_->tick(monotonicMs()));
+                continue;
+            }
             if(reconnectAt_ && monotonicMs()>=reconnectAt_ && !cancel_) {
                 reconnectAt_=0;
                 if(reconnectArmed_ && api_->authenticated())
@@ -574,6 +584,7 @@ void Client::run() {
                 reconnectAttempts_=0;connectedSince_=0;
             }
             tickQuality();
+            maybeEnterSuperScreen();
             tickVideoScale();
             if(pendingScreen_ && monotonicMs()>=pendingScreen_->deadline){
                 diagnostic("select-screen-timeout");
@@ -585,7 +596,7 @@ void Client::run() {
                 if(media_ && media_->frameAgeMs()>3000){
                     diagnostic("select-screen-no-frames");
                     std::lock_guard lock(stateMutex_);state_.screenNotice="电脑没有发来这台显示器的画面，可以换回其他显示器";
-                }else if(media_ && (activeScreenId_==superScreen_ || snapshot().desktopVirtual)){
+                }else if(media_ && (screenType(sourceScreens_,activeScreenId_)==2 || snapshot().desktopVirtual)){
                     // The request sent with the switch is sometimes lost while the host still brings
                     // the screen up at its default size (2026-11-02): ask once more.
                     const auto m=media_->stats();
@@ -652,6 +663,7 @@ void Client::run() {
                 // Connected/failed callbacks may arrive while processing SDP/ICE.
                 // Apply them before the deadline, including callbacks queued at its boundary.
                 drainEvents();
+                if(exitingSuperScreen_)continue;
                 if (socket_ && monotonicMs() - lastPacket_ > heartbeatTimeout_)
                     throw std::runtime_error("信令心跳超时");
             }
@@ -694,6 +706,10 @@ void Client::run() {
                 else
                     diagnostic("failure-selected-pair-unavailable");
             }
+            // A cancelled socket operation may throw before the queued exit is
+            // consumed. Keep the peer and screen evidence for that command.
+            if(snapshot().exiting && !exitingSuperScreen_)continue;
+            if(exitingSuperScreen_){finishExit(ExitResult::Unavailable);continue;}
             disconnect();
             if (cancel_) {
                 cancel_ = false;
@@ -715,6 +731,7 @@ void Client::run() {
             }
         } catch (...) {
             diagnostic("client-unknown-exception");
+            if(exitingSuperScreen_){finishExit(ExitResult::Unavailable);continue;}
             reconnectAt_=0;reconnectArmed_=false;
             disconnect();
             cancel_ = false;
@@ -750,16 +767,16 @@ void Client::requestStreamSize(int screen) {
 }
 // Sends a screen selection, the super screen exit that has to come before it, or the super
 // screen's return (the official app's own requests, uuyc 4.45); false if it did not go out.
-bool Client::sendScreenRpc(int target,bool quit) {
+bool Client::sendScreenRpc(int target,ScreenAction action) {
     const auto channel=channels_.find("TEXT_DATA_CHANNEL");
     if(channel==channels_.end() || !channel->second->isOpen())return false;
-    const bool enter=!quit && target==superScreen_;
+    const bool quit=action==ScreenAction::QuitSuper,enter=action==ScreenAction::EnterSuper;
     try{
         const auto id=nextQualityRpc_;
         const auto bytes=quit?quitSuperScreenRpc(id):enter?enterSuperScreenRpc(id,streamWidth_,streamHeight_):
             selectScreenRpc(id,target,streamFps_,streamQuality_,hevc_,streamWidth_,streamHeight_,streamQuality_==6?maxBitrateMbps_:0);
         channel->second->send(reinterpret_cast<const std::byte*>(bytes.data()),bytes.size());
-        pendingScreen_=PendingScreen{id,monotonicMs()+8000,target,quit};++nextQualityRpc_;
+        pendingScreen_=PendingScreen{id,monotonicMs()+8000,target,action};++nextQualityRpc_;
         pickedScreen_=true;pendingVideoScale_.reset();
     }catch(const std::exception &){return false;}
     diagnostic(((quit?"quit-super-screen-for-":enter?"enter-super-screen-":"select-screen-request-")+
@@ -770,42 +787,134 @@ void Client::finishScreen(const std::string &notice) {
     pendingScreen_.reset();
     std::lock_guard lock(stateMutex_);state_.screenRequested=-1;state_.screenNotice=notice;
 }
+void Client::maybeEnterSuperScreen() {
+    if(!autoSuperScreen_.pending(secondScreen_) || cancel_ || pendingScreen_ || pendingQuality_ || activeScreenId_<0)return;
+    const auto channel=channels_.find("TEXT_DATA_CHANNEL");
+    const bool open=channel!=channels_.end() && channel->second->isOpen();
+    if(!autoSuperScreen_.shouldEnter(secondScreen_,open,screenType(sourceScreens_,activeScreenId_)))return;
+    if(!sendScreenRpc(superScreen_,ScreenAction::EnterSuper)){
+        finishScreen("超级屏请求发送失败");return;
+    }
+    std::lock_guard lock(stateMutex_);
+    state_.screenRequested=superScreen_;state_.screenNotice="正在进入超级屏…";
+}
+void Client::beginExit(SuperScreenExit::PostAction action,const Json &data) {
+    if(exitingSuperScreen_){exitingSuperScreen_->repeat(action);return;}
+    reconnectArmed_=false;reconnectAt_=0;reconnectAttempts_=0;
+    {
+        std::lock_guard lock(inbox_->mutex);
+        closeInputAdmission(inbox_->inputAdmission);
+    }
+    release();
+    const bool sound=data.contains("restoreSound") && data.at("restoreSound")==true &&
+        data.contains("deviceId") && data.at("deviceId").is_string();
+    exitingSuperScreen_=SuperScreenExit{0,generation_,monotonicMs()+1500,action,sound,
+        sound?data.at("deviceId").get<std::string>():std::string{}};
+    if(!needsSuperScreenQuit(screenType(sourceScreens_,activeScreenId_),pendingScreen_)){
+        finishExit(ExitResult::NoSuperScreen);return;
+    }
+    const auto channel=channels_.find("TEXT_DATA_CHANNEL");
+    if(channel==channels_.end() || !channel->second->isOpen()){
+        finishExit(ExitResult::Unavailable);return;
+    }
+    try {
+        exitingSuperScreen_->requestId=nextQualityRpc_++;
+        const auto bytes=quitSuperScreenRpc(exitingSuperScreen_->requestId);
+        channel->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
+        diagnostic("quit-super-screen-request");
+    } catch(...) {finishExit(ExitResult::Unavailable);}
+}
+void Client::finishExit(ExitResult result) {
+    if(result==ExitResult::Waiting)return;
+    const auto exit=std::move(*exitingSuperScreen_);
+    exitingSuperScreen_.reset();
+    switch(result) {
+    case ExitResult::Confirmed: diagnostic("quit-super-screen-confirmed-screens");break;
+    case ExitResult::Failed: diagnostic("quit-super-screen-ack-error");break;
+    case ExitResult::Timeout: diagnostic("quit-super-screen-timeout");break;
+    case ExitResult::AckNoScreens: diagnostic("quit-super-screen-ack-no-screens");break;
+    case ExitResult::Unavailable: diagnostic("quit-super-screen-unavailable");break;
+    default: break;
+    }
+    if(exit.restoreSound && !exit.restoreSoundDeviceId.empty() && exit.restoreSoundDeviceId==connectedDeviceId_){
+        const auto channel=channels_.find(systemActionChannel);
+        if(snapshot().streaming && channel!=channels_.end() && channel->second->isOpen()){
+            try {
+                const auto bytes=simpleActionMessage(nextQualityRpc_++,16,std::nullopt);
+                const bool sent=channel->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
+                diagnostic(sent?"sound-restore-disconnect-sent":"sound-restore-disconnect-queued");
+            } catch(...) {diagnostic("sound-restore-disconnect-send-failed");}
+        } else diagnostic("sound-restore-disconnect-channel-unavailable");
+    }
+    disconnect();
+    cancel_=false;
+    if(exit.postAction==SuperScreenExit::PostAction::Logout){
+        api_->logout();
+        std::lock_guard lock(stateMutex_);
+        state_.devices=Json::array();state_.nickname.clear();
+    }
+    setState("idle","");
+    std::lock_guard lock(stateMutex_);
+    state_.loginMode="qr";
+    if(result!=ExitResult::NoSuperScreen)state_.exitRecoveryNotice=exitRecoveryNotice(result);
+    state_.exiting=false;
+}
 void Client::handle(const Event &event) {
     const auto &e = event.type;
     const auto &data = event.data;
-    if(e=="disconnect" || e=="cancel" || e=="logout" || e=="login" || e=="sms-open") {
+    if(e=="disconnect" || e=="cancel" || e=="logout"){
+        beginExit(e=="logout"?SuperScreenExit::PostAction::Logout:SuperScreenExit::PostAction::Disconnect,data);
+        return;
+    }
+    // Keep draining callbacks, but never switch, resize, reopen input or
+    // reconnect while waiting for the host to remove its virtual display.
+    if(exitingSuperScreen_){
+        if(e=="quality-screens"){
+            const int screen=currentScreen(data,pendingScreen_ && pendingScreen_->target==0);
+            finishExit(exitingSuperScreen_->screens(event.generation,screenType(data.at("screens"),screen)));
+        }else if(e=="quality-rpc-ack"){
+            const bool error=data.value("errors",0u) || data.value("code",0);
+            finishExit(exitingSuperScreen_->ack(event.generation,data.at("id").get<uint64_t>(),error));
+        }
+        return;
+    }
+    if(e=="login" || e=="sms-open") {
         reconnectArmed_=false;reconnectAt_=0;reconnectAttempts_=0;
     }
     if(e=="quality-screens") {
-        int screen=data.at("screen").get<int>();
         // Protobuf leaves out a current ID of 0: in a dedicated desktop session the list then holds
         // only the virtual display while monitor 0, picked from the drawer, streams (2026-11-02).
-        if(screen<0 && data.value("omitted",false) && (pendingScreen_?pendingScreen_->target==0:pickedScreen_ && activeScreenId_==0))
-            screen=0;
+        const int screen=currentScreen(data,pendingScreen_?pendingScreen_->target==0:pickedScreen_ && activeScreenId_==0);
         if(screen!=activeScreenId_){
             activeScreenId_=screen;
             pendingVideoScale_.reset();videoScaleAttempted_=false;videoScaleVerified_=false;nextVideoScaleCheck_=0;
             setVideoScaleNotice("屏幕信息已更新，等待核对视频尺寸");
             diagnostic(("quality-current-screen-"+std::to_string(screen)+"-count-"+std::to_string(data.at("count").get<unsigned>())).c_str());
-            if(pendingQuality_ && pendingQuality_->screenId!=screen)
+            if(pendingQuality_ && pendingQuality_->screenId!=screen){
                 fallbackQuality("电脑屏幕已变化，正在重新连接…");
+                return;
+            }
         }
+        sourceScreens_=data.at("screens");
+        const int type=screenType(sourceScreens_,screen);
         {
             std::lock_guard lock(stateMutex_);
+            if(type>=0)state_.exitRecoveryNotice.clear();
             state_.desktopVirtual=data.value("type",0)==1;
             state_.desktopScale=data.value("scale",0);state_.desktopScaleRecommended=data.value("recommended_scale",0);
             state_.desktopScales=data.value("scales",std::vector<int>{});
             if(state_.desktopScale==state_.desktopScaleRequested)state_.desktopScaleRequested=0;
             state_.screenCurrent=screen;
         }
-        sourceScreens_=data.value("screens",Json::array());
+        if(screenType(sourceScreens_,superScreen_)>=0)superScreen_=-1;
         for(const auto &s:sourceScreens_)if(s.value("type",0)==2)superScreen_=s.value("id",-1);
         publishScreens();
-        if(pendingScreen_ && screen==pendingScreen_->target){
-            if(screen==superScreen_ || data.value("type",0)==1)requestStreamSize(screen);
+        if(pendingScreen_ && pendingScreen_->arrived(screen,type)){
+            if(type==2 || type==1)requestStreamSize(screen);
             finishScreen("");screenCheckAt_=monotonicMs()+4000;
         }
-        else if(pendingScreen_ && pendingScreen_->quitting && data.value("type",0)!=2 && !sendScreenRpc(pendingScreen_->target,false))
+        else if(pendingScreen_ && pendingScreen_->action==ScreenAction::QuitSuper && screen>=0 && type!=2 &&
+                !sendScreenRpc(pendingScreen_->target,ScreenAction::Select))
             finishScreen("切换请求发送失败");
         // Dedicated desktop: the host brings the virtual display up at the size it
         // remembers for this client. Ask once for the stream size if it offers it.
@@ -1193,42 +1302,6 @@ void Client::handle(const Event &event) {
             setState("sms-verifying", "正在验证短信验证码…");
             completeLogin(sms_.login(request, data));
         }
-    } else if (e == "cancel" || e == "disconnect") {
-        if(e=="disconnect"){
-            if(data.value("restoreSound",false) && data.value("deviceId",std::string{})==connectedDeviceId_){
-                const auto channel=channels_.find(systemActionChannel);
-                if(snapshot().streaming && channel!=channels_.end() && channel->second->isOpen()){
-                    const auto bytes=simpleActionMessage(nextQualityRpc_++,16,std::nullopt);
-                    try {
-                        const bool sent=channel->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
-                        diagnostic(sent?"sound-restore-disconnect-sent":"sound-restore-disconnect-queued");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(220));
-                        const auto deadline=monotonicMs()+500;
-                        while(channel->second->isOpen() && channel->second->bufferedAmount()>0 && monotonicMs()<deadline)
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                        if(channel->second->bufferedAmount()>0)diagnostic("sound-restore-disconnect-drain-timeout");
-                    } catch(...) {diagnostic("sound-restore-disconnect-send-failed");}
-                } else diagnostic("sound-restore-disconnect-channel-unavailable");
-            }
-        }
-        reconnectArmed_ = false; // User-initiated disconnect, disable auto-reconnect
-        disconnect();
-        cancel_ = false;
-        {
-            std::lock_guard lock(stateMutex_);
-            state_.loginMode = "qr";
-        }
-        setState("idle", "");
-    } else if (e == "logout") {
-        disconnect();
-        cancel_ = false;
-        api_->logout();
-        {
-            std::lock_guard lock(stateMutex_);
-            state_.devices = Json::array();
-            state_.nickname.clear();
-        }
-        setState("idle", "");
     } else if (e == "refresh") {
         if (api_->authenticated()) {
             cancel_ = false;
@@ -1237,12 +1310,24 @@ void Client::handle(const Event &event) {
         } else
             setState("idle", "请先扫码登录");
     } else if (e == "connect" || e=="retry-connect") {
-        if(e=="connect") {reconnectArmed_=true;reconnectAttempts_=0;reconnectAt_=0;secondScreen_=data.value("secondScreen",false);}
-        else if(!reconnectArmed_) return;
+        if(e=="retry-connect" && !reconnectArmed_)return;
+        {
+            std::lock_guard lock(stateMutex_);
+            if(state_.exiting)return;
+            cancel_=false;
+        }
+        if(e=="connect") {
+            reconnectArmed_=true;reconnectAttempts_=0;reconnectAt_=0;
+            secondScreen_=data.value("secondScreen",false);
+            autoSuperScreen_={data.value("autoSuperScreen",false)};
+        }
         connectedDeviceId_ = data.at("deviceId").get<std::string>();
         disconnect();
-        {std::lock_guard lock(stateMutex_);state_.activeDeviceId=connectedDeviceId_;}
-        cancel_ = false;
+        {
+            std::lock_guard lock(stateMutex_);
+            state_.activeDeviceId=connectedDeviceId_;
+            if(e=="connect")state_.exitRecoveryNotice.clear();
+        }
         setState("joining", "正在加入远控房间…");
         auto room = api_->request(
             "POST", "/api/v1/room/join/by_device/" + percentEncode(data.at("deviceId").get<std::string>()),
@@ -1314,9 +1399,11 @@ void Client::handle(const Event &event) {
             refuse("电脑的显示器已变化，请重新选择");return;
         }
         // In super screen the host streams a virtual display in place of its desktop; leave it first.
-        const bool super=std::any_of(sourceScreens_.begin(),sourceScreens_.end(),[&](const Json &s){
-            return s.value("id",-1)==activeScreenId_ && s.value("type",0)==2;});
-        if(!sendScreenRpc(target,super)){refuse("切换请求发送失败");return;}
+        const bool super=screenType(sourceScreens_,activeScreenId_)==2;
+        const bool enter=target==superScreen_;
+        if(!enter)autoSuperScreen_.userExited=true;
+        const auto action=super?ScreenAction::QuitSuper:enter?ScreenAction::EnterSuper:ScreenAction::Select;
+        if(!sendScreenRpc(target,action)){refuse("切换请求发送失败");return;}
         std::lock_guard lock(stateMutex_);state_.screenRequested=target;state_.screenNotice="正在切换显示器…";
     } else if(e=="privacy-screen-ack") {
         if(!pendingPrivacy_ || data.at("id").get<uint64_t>()!=pendingPrivacy_->id)return;
@@ -2256,6 +2343,9 @@ void Client::disconnect() {
     setVideoScaleNotice("");
     pendingPrivacy_.reset();
     {std::lock_guard lock(stateMutex_);state_.qualityPending=false;state_.settingApplyPending=false;
+        // The user can cancel during reconnect, after this peer is already gone.
+        if(!state_.exiting && needsSuperScreenQuit(screenType(sourceScreens_,activeScreenId_),pendingScreen_))
+            state_.exitRecoveryNotice=exitRecoveryNotice(ExitResult::Unavailable);
         state_.privacyPending=false;state_.privacyKnown=false;state_.privacyMode=PrivacyMode::Off;state_.privacyRequestedMode=PrivacyMode::Unknown;state_.privacyNotice.clear();
         state_.desktopVirtual=false;state_.desktopScale=state_.desktopScaleRecommended=state_.desktopScaleRequested=0;
         state_.desktopScales.clear();state_.desktopScaleNotice.clear();
@@ -2366,8 +2456,12 @@ void Client::commitQuality(const QualityValues &q,bool hotCap,const char *notice
                 "-feedback"+(q.quality==6?(q.cap>0?"custom":"off"):"on")).c_str());
 }
 void Client::reconnectQuality(const QualityValues &q,const char *notice) {
-    const auto device=connectedDeviceId_;commitQuality(q,false,notice);disconnect();
-    setState("idle",notice);if(!device.empty())post("connect",{{"deviceId",device}});
+    commitQuality(q,false,notice);
+    if(cancel_)return;
+    disconnect();
+    if(connectedDeviceId_.empty() || !reconnectArmed_){setState("idle",notice);return;}
+    setState("reconnecting",notice);
+    post("retry-connect",{{"deviceId",connectedDeviceId_}},generation_);
 }
 void Client::finishQuality() {
     if(!pendingQuality_ || !pendingQuality_->acknowledged)return;
