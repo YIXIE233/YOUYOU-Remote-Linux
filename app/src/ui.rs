@@ -4,13 +4,13 @@
 //! project's SVG icons (resvg) and the login QR code as alpha masks.
 //! Immediate mode: pages are redrawn from state on every change, widgets
 //! report clicks from the input fed in since the last frame. Layout is in dp
-//! (SDL window units); `scale` turns dp into drawable pixels.
+//! (independent of the video viewport); `scale` turns dp into drawable pixels.
 use ab_glyph::{point, Font, FontVec, Glyph, PxScale, ScaleFont};
 use glow::HasContext;
 use sdl2::controller::{Axis, Button};
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
-use sdl2::mouse::MouseButton;
+use sdl2::mouse::{MouseButton, MouseWheelDirection};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -41,6 +41,14 @@ pub const WHITE: Rgba = rgb(0xFFFFFF);
 pub const RADIUS: f32 = 6.0;
 /// Lenovo Xiaoxin Pad Pro 12.7 2025 (TB375FC): 2944x1840 on 12.7 inches (~273 PPI).
 const PANEL_PPI: f32 = 273.0;
+pub const UI_SCALES: [u16; 4] = [100, 110, 125, 150];
+
+pub(crate) fn metrics(window: (u32, u32), drawable: (u32, u32), percent: u16) -> (f32, f32, (f32, f32)) {
+    let compositor = drawable.0 as f32 / window.0.max(1) as f32;
+    let base = (PANEL_PPI / 160.0).max(compositor);
+    let scale = base * (percent as f32 / 100.0);
+    (scale, compositor / scale, (drawable.0 as f32 / scale, drawable.1 as f32 / scale))
+}
 
 const SVG: &[(&str, &[u8])] = &[
     ("account", include_bytes!("../../assets/icons/account.svg")),
@@ -103,6 +111,19 @@ impl Rect {
     pub fn contains(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+    fn tapped(self, press: Option<(f32, f32)>, release: Option<(f32, f32)>) -> bool {
+        press.is_some_and(|p| self.contains(p)) && release.is_some_and(|p| self.contains(p))
+    }
+    fn intersect(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Self::new(x, y, ((self.x + self.w).min(other.x + other.w) - x).max(0.0),
+            ((self.y + self.h).min(other.y + other.h) - y).max(0.0))
+    }
+    fn scissor(self, scale: f32, height: i32) -> (i32, i32, i32, i32) {
+        let px = |v: f32| (v * scale).round() as i32;
+        let (left, bottom) = (px(self.x), px(self.y + self.h));
+        (left, height - bottom, px(self.x + self.w) - left, bottom - px(self.y))
+    }
     pub fn grow(&self, d: f32) -> Self {
         Self::new(self.x - d, self.y - d, self.w + 2.0 * d, self.h + 2.0 * d)
     }
@@ -112,6 +133,36 @@ impl Rect {
     fn scaled(&self, s: f32) -> Self {
         let (cx, cy) = self.center();
         Self::new(cx - self.w * s / 2.0, cy - self.h * s / 2.0, self.w * s, self.h * s)
+    }
+}
+
+// Only one page or drawer scrolls at a time. Keep the measured height for the next input batch.
+#[derive(Default)]
+struct Scroll {
+    name: &'static str,
+    area: Rect,
+    height: f32,
+    offset: f32,
+    drag: Option<f32>,
+}
+
+pub(crate) fn scroll_offset(offset: f32, height: f32, viewport: f32) -> f32 {
+    offset.clamp(0.0, (height - viewport).max(0.0))
+}
+
+impl Scroll {
+    fn by(&mut self, delta: f32) {
+        self.offset = scroll_offset(self.offset + delta, self.height, self.area.h);
+    }
+
+    fn motion(&mut self, y: f32, dragging: bool) -> bool {
+        let Some(last) = self.drag else { return false };
+        if !dragging && (last - y).abs() < 6.0 {
+            return false;
+        }
+        self.by(last - y);
+        self.drag = Some(y);
+        true
     }
 }
 
@@ -172,6 +223,8 @@ pub struct Ui {
     scale: f32,
     /// dp per SDL window unit, for mouse positions.
     unit: f32,
+    clips: Vec<Rect>,
+    scroll: Scroll,
     // Input since the last frame. One pointer: the mouse or the first finger down.
     targets: Vec<(u64, Rect)>,
     focus: Option<u64>,
@@ -297,6 +350,8 @@ impl Ui {
                 size: (1.0, 1.0),
                 scale: 1.0,
                 unit: 1.0,
+                clips: Vec::new(),
+                scroll: Scroll::default(),
                 targets: Vec::new(),
                 focus: None,
                 keyboard: false,
@@ -356,14 +411,17 @@ impl Ui {
         [(r.x * s).round(), (r.y * s).round(), (r.w * s).round(), (r.h * s).round()]
     }
 
-    /// Starts a frame over the whole drawable; `window` is the SDL window size.
-    pub fn begin(&mut self, window: (u32, u32), drawable: (u32, u32)) {
-        // Android's dp, 1/160 inch: pages are as big on the glass as the official app's.
-        // KDE's own 1.9 scale left 16 dp text 1.9 mm tall on this panel (owner: unreadable).
-        let compositor = drawable.0 as f32 / window.0.max(1) as f32;
-        self.scale = (PANEL_PPI / 160.0).max(compositor);
-        self.unit = compositor / self.scale;
-        self.size = (drawable.0 as f32 / self.scale, drawable.1 as f32 / self.scale);
+    /// Update before feeding any more events, including events in the same resize batch.
+    pub fn resize(&mut self, window: (u32, u32), drawable: (u32, u32), percent: u16) {
+        let next = metrics(window, drawable, percent);
+        if (self.scale, self.unit, self.size) != next {
+            (self.scale, self.unit, self.size) = next;
+            self.cancel_pointer();
+            self.dirty = true;
+        }
+    }
+
+    pub fn begin(&mut self, drawable: (u32, u32)) {
         self.frame += 1;
         self.dirty = false;
         self.animating = false;
@@ -391,17 +449,73 @@ impl Ui {
         if !self.down {
             self.press = None;
         }
-        // Text that was not drawn this frame or the last goes (stats change every frame).
+        // Drop stale stats and old raster sizes after a resize or scale change.
         let frame = self.frame;
         let gl = &self.gl;
-        self.texts.retain(|_, t| {
+        let recent = |t: &Tex| {
             let keep = t.used + 1 >= frame;
             if !keep {
                 unsafe { gl.delete_texture(t.id) };
             }
             keep
-        });
+        };
+        self.texts.retain(|_, t| recent(t));
+        self.icons.retain(|_, t| recent(t));
+        debug_assert!(self.clips.is_empty());
         unsafe { gl.disable(glow::BLEND) };
+    }
+
+    fn visible(&self, r: Rect) -> Rect {
+        self.clips.last().map_or(r, |clip| r.intersect(*clip))
+    }
+
+    fn apply_clip(&self) {
+        unsafe {
+            if let Some(r) = self.clips.last() {
+                let (x, y, w, h) = r.scissor(self.scale, (self.size.1 * self.scale).round() as i32);
+                self.gl.enable(glow::SCISSOR_TEST);
+                self.gl.scissor(x, y, w, h);
+            } else {
+                self.gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+    }
+
+    pub fn push_clip(&mut self, r: Rect) {
+        self.clips.push(self.visible(r).intersect(Rect::new(0.0, 0.0, self.size.0, self.size.1)));
+        self.apply_clip();
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.clips.pop();
+        self.apply_clip();
+    }
+
+    /// Returns the top of the content. Pass its final y coordinate to end_scroll.
+    pub fn begin_scroll(&mut self, name: &'static str, area: Rect) -> f32 {
+        self.push_clip(area);
+        if self.scroll.name != name {
+            self.scroll = Scroll { name, ..Scroll::default() };
+        }
+        self.scroll.area = area;
+        self.scroll.by(0.0);
+        area.y - self.scroll.offset
+    }
+
+    pub fn end_scroll(&mut self, bottom: f32) {
+        let s = &mut self.scroll;
+        let r = s.area;
+        let old = s.offset;
+        s.height = bottom - r.y + old;
+        s.by(0.0);
+        self.dirty |= old != s.offset;
+        if s.height > r.h && r.h > 0.0 {
+            let h = (r.h * r.h / s.height).max(24.0).min(r.h);
+            let y = r.y + (r.h - h) * s.offset / (s.height - r.h);
+            self.rect(Rect::new(r.x + r.w - 9.0, r.y, 4.0, r.h), 2.0, alpha(MUTED, 0.10));
+            self.rect(Rect::new(r.x + r.w - 9.0, y, 4.0, h), 2.0, alpha(MUTED, 0.45));
+        }
+        self.pop_clip();
     }
 
     pub fn clear(&self, color: Rgba) {
@@ -508,7 +622,9 @@ impl Ui {
             let t = self.upload(&data, px, px, false, false);
             self.icons.insert((name, px), t);
         }
-        let id = self.icons[&(name, px)].id;
+        let icon = self.icons.get_mut(&(name, px)).expect("cached");
+        icon.used = self.frame;
+        let id = icon.id;
         let half = px as f32 / 2.0;
         self.quad([(cx * self.scale - half).round(), (cy * self.scale - half).round(), px as f32, px as f32], color, 0.0, 0.0, 1,
             Some(id));
@@ -551,7 +667,18 @@ impl Ui {
             Event::MouseButtonDown { which, mouse_btn: MouseButton::Left, x, y, .. } if which != u32::MAX => {
                 self.pointer_down((x as f32 * self.unit, y as f32 * self.unit))
             }
-            Event::MouseMotion { which, x, y, .. } if which != u32::MAX => self.pos = (x as f32 * self.unit, y as f32 * self.unit),
+            Event::MouseMotion { which, x, y, .. } if which != u32::MAX => self.pointer_move((x as f32 * self.unit, y as f32 * self.unit)),
+            Event::MouseWheel { which, y, precise_y, direction, mouse_x, mouse_y, .. } if which != u32::MAX => {
+                let p = (mouse_x as f32 * self.unit, mouse_y as f32 * self.unit);
+                if self.scroll.area.contains(p) {
+                    let lines = if precise_y == 0.0 { y as f32 } else { precise_y };
+                    let old = self.scroll.offset;
+                    self.scroll.by(lines * if direction == MouseWheelDirection::Flipped { 48.0 } else { -48.0 });
+                    if old != self.scroll.offset {
+                        self.press = None;
+                    }
+                }
+            }
             Event::MouseButtonUp { which, mouse_btn: MouseButton::Left, x, y, .. } if which != u32::MAX => {
                 self.pointer_up((x as f32 * self.unit, y as f32 * self.unit))
             }
@@ -559,7 +686,7 @@ impl Ui {
                 self.finger = Some(finger_id);
                 self.pointer_down((x * w, y * h));
             }
-            Event::FingerMotion { finger_id, x, y, .. } if self.finger == Some(finger_id) => self.pos = (x * w, y * h),
+            Event::FingerMotion { finger_id, x, y, .. } if self.finger == Some(finger_id) => self.pointer_move((x * w, y * h)),
             Event::FingerUp { finger_id, x, y, .. } if self.finger == Some(finger_id) => {
                 self.finger = None;
                 self.pointer_up((x * w, y * h));
@@ -567,6 +694,8 @@ impl Ui {
             Event::KeyDown { scancode: Some(s), .. } => match s {
                 Scancode::Up => self.nav(0.0, -1.0),
                 Scancode::Down => self.nav(0.0, 1.0),
+                Scancode::PageUp => self.scroll.by(-self.scroll.area.h * 0.8),
+                Scancode::PageDown => self.scroll.by(self.scroll.area.h * 0.8),
                 Scancode::Left => self.nav(-1.0, 0.0),
                 Scancode::Right => self.nav(1.0, 0.0),
                 Scancode::Return | Scancode::KpEnter | Scancode::Space => self.press_focused(),
@@ -580,6 +709,8 @@ impl Ui {
             Event::ControllerButtonDown { button, .. } => match button {
                 Button::DPadUp => self.nav(0.0, -1.0),
                 Button::DPadDown => self.nav(0.0, 1.0),
+                Button::LeftShoulder => self.scroll.by(-self.scroll.area.h * 0.8),
+                Button::RightShoulder => self.scroll.by(self.scroll.area.h * 0.8),
                 Button::DPadLeft => self.nav(-1.0, 0.0),
                 Button::DPadRight => self.nav(1.0, 0.0),
                 Button::A => self.press_focused(),
@@ -605,10 +736,30 @@ impl Ui {
 
     fn pointer_down(&mut self, p: (f32, f32)) {
         (self.press, self.pos, self.down, self.keyboard) = (Some(p), p, true, false);
+        self.release = None;
+        self.scroll.drag = self.scroll.area.contains(p).then_some(p.1);
+    }
+
+    fn pointer_move(&mut self, p: (f32, f32)) {
+        self.pos = p;
+        if self.scroll.motion(p.1, self.press.is_none()) {
+            self.press = None;
+        }
     }
 
     fn pointer_up(&mut self, p: (f32, f32)) {
-        (self.pos, self.release, self.down) = (p, Some(p), false);
+        self.pointer_move(p);
+        self.scroll.drag = None;
+        (self.release, self.down) = (Some(p), false);
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.dirty |= self.down;
+        self.scroll.drag = None;
+        self.finger = None;
+        self.down = false;
+        self.press = None;
+        self.release = None;
     }
 
     /// Moves focus to the nearest target in the direction (the first press only shows it).
@@ -641,15 +792,19 @@ impl Ui {
 
     /// A click anywhere in `r` that is not a focus target (e.g. the picture around a drawer).
     pub fn tap(&self, r: Rect) -> bool {
-        self.release.is_some_and(|p| r.contains(p)) && self.press.is_some_and(|p| r.contains(p))
+        self.visible(r).tapped(self.press, self.release)
     }
 
     /// Registers a focus target and reports what the input did to it.
     pub fn hit(&mut self, name: &str, r: Rect) -> Hit {
+        let r = self.visible(r);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return Hit::default();
+        }
         let id = key(name);
         self.targets.push((id, r));
         let hit = Hit {
-            clicked: self.tap(r) || (self.activate && self.focus == Some(id)),
+            clicked: r.tapped(self.press, self.release) || (self.activate && self.focus == Some(id)),
             pressed: self.down && self.press.is_some_and(|p| r.contains(p)) && r.contains(self.pos),
             focused: self.keyboard && self.focus == Some(id),
         };
@@ -718,6 +873,12 @@ impl Ui {
             cx += w + 10.0;
         }
         (picked, cy + 46.0 - y)
+    }
+
+    pub fn scale_chips(&mut self, x: f32, y: f32, width: f32, percent: u16) -> (Option<u16>, f32) {
+        let labels = UI_SCALES.map(|v| format!("{v}%"));
+        let (pick, used) = self.chips("ui-scale", x, y, width, &labels, UI_SCALES.iter().position(|v| *v == percent));
+        (pick.map(|i| UI_SCALES[i]), used)
     }
 
     /// A form value: label on the left, value (or placeholder) on the right.
@@ -798,6 +959,50 @@ pub fn edit(value: &mut String, key: char, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fractional_panel_scale_and_pointer_units() {
+        for (percent, width, height) in [(100, 1308.0, 817.5), (110, 1189.091, 743.182),
+            (125, 1046.4, 654.0), (150, 872.0, 545.0)] {
+            let (scale, unit, (w, h)) = metrics((1308, 818), (2944, 1840), percent);
+            assert!((w - width).abs() < 0.01 && (h - height).abs() < 0.01);
+            assert!((scale * unit - 2944.0 / 1308.0).abs() < 0.0001);
+            assert!((w / 2.0 - 654.0 * unit).abs() < 0.001);
+        }
+        let (scale, unit, _) = metrics((1280, 800), (1280, 800), 150);
+        assert_eq!(scale, 273.0 / 160.0 * 1.5);
+        assert_eq!(unit, 1.0 / scale);
+    }
+
+    #[test]
+    fn nested_clips_limit_pointer_and_flip_framebuffer_y() {
+        let clip = Rect::new(0.0, 50.0, 400.0, 200.0).intersect(Rect::new(20.0, 0.0, 200.0, 100.0));
+        assert_eq!(clip.scissor(2.25, 1840), (45, 1615, 450, 112));
+        let button = Rect::new(10.0, 30.0, 100.0, 60.0);
+        let visible = button.intersect(clip);
+        let inside = Some((20.0, 50.0));
+        assert!(visible.tapped(inside, inside));
+        for p in [(15.0, 70.0), (25.0, 49.0)] {
+            assert!(button.contains(p) && !visible.contains(p));
+            assert!(!visible.tapped(inside, Some(p)));
+            assert!(!visible.tapped(Some(p), inside));
+        }
+        assert_eq!(button.intersect(Rect::new(0.0, 90.0, 100.0, 60.0)).h, 0.0);
+    }
+
+    #[test]
+    fn scroll_drag_cancels_taps_even_at_limits() {
+        let mut s = Scroll { area: Rect::new(0.0, 72.0, 420.0, 200.0), height: 600.0,
+            drag: Some(120.0), ..Scroll::default() };
+        assert!(!s.motion(116.0, false));
+        assert!(s.motion(100.0, false));
+        assert_eq!(s.offset, 20.0);
+        assert!(s.motion(102.0, true));
+        assert_eq!(s.offset, 18.0);
+        assert!(s.motion(180.0, true));
+        assert_eq!(s.offset, 0.0);
+        assert!(s.motion(210.0, true));
+    }
+
     #[test]
     fn edits_digits() {
         let mut v = String::new();

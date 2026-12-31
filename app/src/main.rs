@@ -14,7 +14,7 @@ use sdl2::controller::{Button, GameController};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Scancode;
 use sdl2::mouse::MouseWheelDirection;
-use sdl2::video::{GLProfile, SwapInterval};
+use sdl2::video::{FullscreenType, GLProfile, SwapInterval};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -28,7 +28,7 @@ const USAGE: &str = "用法：
   youyou play <片段.h264|.hevc> [帧率]   不联网的解码与显示自测（默认 120 帧）
   youyou import-apk <官方电视版 APK> | import-key <signing.key> | download-key
 环境变量：YY_PACE=1|0 临时盖过界面里的画面节奏（流畅|低延迟）；YY_VSYNC=1 低延迟时也开垂直同步；YY_TOUCH=mouse|touch、YY_DESKTOP=1|0 临时盖过界面里的触屏和专用桌面设置；
-  connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
+  YY_UI_SCALE=100|110|125|150 临时设置界面缩放；connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
 const TOUCH_MOUSE: u32 = u32::MAX; // SDL_TOUCH_MOUSEID: mouse events synthesized from touch
 /// A touch starting this close to the left or right edge (dp) and moving this far in opens the menu.
 const EDGE: f32 = 24.0;
@@ -171,7 +171,7 @@ fn online(device: &Value) -> bool {
 }
 
 /// The app's own choices (upstream keeps the stream settings in its config.ini),
-/// saved as app.ini in the state directory. YY_DESKTOP, YY_TOUCH and YY_PACE override them.
+/// saved as app.ini in the state directory.
 struct Prefs {
     /// Ask the computer for a dedicated virtual screen (upstream's secondScreen).
     desktop: bool,
@@ -179,6 +179,8 @@ struct Prefs {
     touch_mouse: bool,
     /// Frame pacer ("流畅", the default): every picture in order, one per refresh.
     pace: bool,
+    ui_scale: u16,
+    scale_override: Option<u16>,
     path: Option<PathBuf>,
 }
 
@@ -186,29 +188,68 @@ impl Prefs {
     fn load() -> Self {
         let path = youyou_account::state_dir().ok().map(|d| d.join("app.ini"));
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let saved = |key: &str| text.lines().any(|l| l.trim() == format!("{key}=1"));
+        let mut prefs = Self::from_ini(&text);
         let env = |key: &str, on: &str| std::env::var(key).ok().map(|v| v == on);
+        prefs.desktop = env("YY_DESKTOP", "1").unwrap_or(prefs.desktop);
+        prefs.touch_mouse = env("YY_TOUCH", "mouse").unwrap_or(prefs.touch_mouse);
+        prefs.pace = env("YY_PACE", "1").unwrap_or(prefs.pace);
+        prefs.scale_override = std::env::var("YY_UI_SCALE").ok().as_deref().and_then(Self::parse_scale);
+        prefs.path = path;
+        prefs
+    }
+    fn parse_scale(value: &str) -> Option<u16> {
+        value.parse().ok().filter(|v| ui::UI_SCALES.contains(v))
+    }
+    fn from_ini(text: &str) -> Self {
+        let saved = |key: &str| text.lines().any(|l| l.trim() == format!("{key}=1"));
         Self {
-            desktop: env("YY_DESKTOP", "1").unwrap_or_else(|| saved("desktop")),
-            touch_mouse: env("YY_TOUCH", "mouse").unwrap_or_else(|| saved("touch_mouse")),
-            pace: env("YY_PACE", "1").unwrap_or_else(|| !text.lines().any(|l| l.trim() == "pace=0")),
-            path,
+            desktop: saved("desktop"),
+            touch_mouse: saved("touch_mouse"),
+            pace: !text.lines().any(|l| l.trim() == "pace=0"),
+            ui_scale: text.lines().find_map(|l| Self::parse_scale(l.trim().strip_prefix("ui_scale=")?)).unwrap_or(100),
+            scale_override: None,
+            path: None,
         }
+    }
+    fn scale(&self) -> u16 {
+        self.scale_override.unwrap_or(self.ui_scale)
+    }
+    fn set_scale(&mut self, percent: u16) {
+        self.scale_override = None;
+        self.ui_scale = percent;
+        self.save();
+    }
+    fn ini(&self) -> String {
+        format!("desktop={}\ntouch_mouse={}\npace={}\nui_scale={}\n",
+            self.desktop as u8, self.touch_mouse as u8, self.pace as u8, self.ui_scale)
     }
     fn save(&self) {
         if let Some(p) = &self.path {
-            let _ = std::fs::write(p, format!("desktop={}\ntouch_mouse={}\npace={}\n", self.desktop as u8, self.touch_mouse as u8, self.pace as u8));
+            if let Err(e) = std::fs::write(p, self.ini()) {
+                eprintln!("保存界面设置失败: {e}");
+            }
         }
     }
 }
 
-/// The fullscreen window, shared by the pages and the stream.
+fn fullscreen_key(e: &Event) -> bool {
+    use sdl2::keyboard::Mod;
+    matches!(e, Event::KeyDown { scancode: Some(Scancode::Return | Scancode::KpEnter), keymod, .. }
+        if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD))
+}
+
+fn window_label(fullscreen: bool) -> &'static str {
+    if fullscreen { "切换窗口" } else { "切换全屏" }
+}
+
+/// The window shared by the pages and the stream.
 struct Screen {
     // GL objects first: they are dropped before the context they live in.
     renderer: video::Renderer,
     ui: ui::Ui,
     _context: sdl2::video::GLContext,
     window: sdl2::video::Window,
+    panel: (u32, u32),
     pump: sdl2::EventPump,
     mouse: sdl2::mouse::MouseUtil,
     events: sdl2::EventSubsystem,
@@ -233,13 +274,16 @@ impl Screen {
         if std::env::var_os("SDL_VIDEO_WAYLAND_WMCLASS").is_none() {
             std::env::set_var("SDL_VIDEO_WAYLAND_WMCLASS", "youyou-linux");
         }
+        if std::env::var_os("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR").is_none() {
+            sdl2::hint::set("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR", "1");
+        }
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let attr = video.gl_attr();
         attr.set_context_profile(GLProfile::GLES);
         attr.set_context_version(3, 0);
         attr.set_depth_size(0);
-        let window = video
+        let mut window = video
             .window("YOUYOU 远程", 1280, 800)
             .opengl()
             .allow_highdpi()
@@ -248,6 +292,12 @@ impl Screen {
             .build()
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
+        // Capture the fullscreen desktop once. A window resize must never change stream presets.
+        let panel = window.drawable_size();
+        // Keep at least 360×240 dp for the pinned controls at the largest UI scale.
+        let (_, unit, _) = ui::metrics(window.size(), panel, 150);
+        window.set_minimum_size((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
+            .map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
         // but at 120 fps on 120 Hz swap interval 1 holds each picture one more refresh
         // (tools/results/20261102-pacing.txt). stream() sets it per session.
@@ -278,6 +328,7 @@ impl Screen {
             ui,
             _context: context,
             window,
+            panel,
             pump: sdl.event_pump()?,
             mouse: sdl.mouse(),
             events,
@@ -288,6 +339,34 @@ impl Screen {
             video,
             _sdl: sdl,
         })
+    }
+
+    fn native_panel_size(&self) -> (u32, u32) {
+        self.panel
+    }
+
+    fn fullscreen(&self) -> bool {
+        self.window.fullscreen_state() != FullscreenType::Off
+    }
+
+    fn toggle_fullscreen(&mut self) -> Result<bool, String> {
+        let next = if self.fullscreen() { FullscreenType::Off } else { FullscreenType::Desktop };
+        self.window.set_fullscreen(next)?;
+        Ok(self.fullscreen())
+    }
+
+    fn switch_window(&mut self) {
+        self.ui.cancel_pointer();
+        if let Err(e) = self.toggle_fullscreen() {
+            eprintln!("切换窗口模式失败: {e}");
+        }
+        self.ui.dirty = true;
+    }
+
+    fn geometry(&mut self, percent: u16) -> ((u32, u32), (u32, u32)) {
+        let (size, drawable) = (self.window.size(), self.window.drawable_size());
+        self.ui.resize(size, drawable, percent);
+        (size, drawable)
     }
 
     /// Opens the first pad plugged in; what to tell the host when it goes.
@@ -446,10 +525,9 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             cursor = Some(menu || waiting);
             screen.mouse.show_cursor(menu || waiting);
         }
-        let (w, h) = screen.window.size();
-        let drawable = screen.window.drawable_size();
-        let view = video::fit(shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height)), drawable);
-        let local = |x: i32, y: i32| (x as f32 / w as f32, y as f32 / h as f32);
+        let (mut size, mut drawable) = screen.geometry(prefs.scale());
+        let picture = shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height));
+        let mut view = video::fit(picture, drawable);
         let (mut fresh, mut pointer, mut pad_moved) = (false, None, false);
         let timeout = match (overlay, screen.ui.dirty, screen.ui.animating) {
             _ if backlog => 0,
@@ -472,24 +550,26 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     fresh = true;
                     continue;
                 }
-                Event::Window { win_event: WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
-                    redraw = true;
-                    continue;
-                }
-                Event::Window { win_event: WindowEvent::FocusLost, .. } => {
+                Event::Window { win_event: WindowEvent::FocusLost | WindowEvent::Leave, .. } => {
                     release(core, &mut input);
+                    (pointer, edge, pad_moved, combo) = (None, None, false, (false, false));
+                    screen.ui.cancel_pointer();
                     continue;
                 }
-                // Ctrl+Alt+Return toggles fullscreen/windowed (matches uuremote-viewer).
-                Event::KeyDown { scancode: Some(Scancode::Return), keymod, repeat: false, .. }
-                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD)
-                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD) =>
-                {
-                    let next = match screen.window.fullscreen_state() {
-                        sdl2::video::FullscreenType::Off => sdl2::video::FullscreenType::Desktop,
-                        _ => sdl2::video::FullscreenType::Off,
-                    };
-                    let _ = screen.window.set_fullscreen(next);
+                e if fullscreen_key(e) || matches!(e, Event::Window {
+                    win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, ..
+                }) => {
+                    if fullscreen_key(e) {
+                        if matches!(e, Event::KeyDown { repeat: true, .. }) {
+                            continue;
+                        }
+                        release(core, &mut input);
+                        (edge, pad_moved, combo) = (None, false, (false, false));
+                        screen.switch_window();
+                    }
+                    (size, drawable) = screen.geometry(prefs.scale());
+                    view = video::fit(picture, drawable);
+                    pointer = None;
                     redraw = true;
                     continue;
                 }
@@ -522,7 +602,8 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 screen.ui.feed(&event);
                 continue;
             }
-            let width = w as f32;
+            let width = size.0.max(1) as f32;
+            let local = |x: i32, y: i32| (x as f32 / width, y as f32 / size.1.max(1) as f32);
             match event {
                 Event::FingerDown { touch_id, finger_id, x, .. }
                     if touch_id != -1 && shown.is_some() && (x * width < EDGE || x * width > width - EDGE) =>
@@ -668,7 +749,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         }
         let mut action = None;
         if overlay {
-            screen.ui.begin(screen.window.size(), drawable);
+            screen.ui.begin(drawable);
             if waiting && !menu {
                 let title = if stage == "reconnecting" { format!("正在重新连接 {alias}") } else { format!("正在连接 {alias}") };
                 if menu::status(&mut screen.ui, &title, snap["detail"].as_str().unwrap_or(""), false) {
@@ -676,7 +757,8 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
             }
             let picked;
-            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, input.desktop_mouse.is_some());
+            let fullscreen = screen.fullscreen();
+            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs, fullscreen);
             action = action.or(picked);
             screen.ui.end();
         }
@@ -689,6 +771,16 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 
         match action {
             Some(menu::Action::Close) => (menu, redraw) = (false, true),
+            Some(menu::Action::ToggleFullscreen) => {
+                release(core, &mut input);
+                (edge, combo) = (None, (false, false));
+                screen.switch_window();
+                redraw = true;
+            }
+            Some(menu::Action::UiScale(percent)) => {
+                prefs.set_scale(percent);
+                redraw = true;
+            }
             Some(menu::Action::Disconnect) => {
                 stats.print(core);
                 return Ok(End::User);

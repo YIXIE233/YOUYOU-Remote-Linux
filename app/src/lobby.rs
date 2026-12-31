@@ -4,6 +4,7 @@
 use crate::bridge::Core;
 use crate::ui::{edit, Kind, Rect, Ui, ACCENT, BG, GREEN, INK, LINE, LINE_TEXT, MUTED, PALE, RADIUS, RED, SURFACE};
 use crate::{online, Prefs, Screen};
+use sdl2::event::{Event, WindowEvent};
 use serde_json::{json, Value};
 use std::sync::mpsc;
 use std::thread;
@@ -73,12 +74,26 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
     screen.mouse.show_cursor(true);
     screen.ui.dirty = true;
     loop {
+        let (_, mut drawable) = screen.geometry(prefs.scale());
         let timeout = if screen.ui.dirty { 0 } else if screen.ui.animating { 8 } else { 250 };
         let first = screen.pump.wait_event_timeout(timeout);
         let events: Vec<_> = first.into_iter().chain(screen.pump.poll_iter()).collect();
         for e in events {
-            if let sdl2::event::Event::Quit { .. } = e {
-                return Ok(Exit::Quit);
+            match &e {
+                Event::Quit { .. } => return Ok(Exit::Quit),
+                e if crate::fullscreen_key(e) => {
+                    if matches!(e, Event::KeyDown { repeat: false, .. }) {
+                        screen.switch_window();
+                        drawable = screen.geometry(prefs.scale()).1;
+                    }
+                    continue;
+                }
+                Event::Window { win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
+                    drawable = screen.geometry(prefs.scale()).1;
+                    screen.ui.dirty = true;
+                }
+                Event::Window { win_event: WindowEvent::FocusLost, .. } => screen.ui.cancel_pointer(),
+                _ => {}
             }
             screen.plug(&e);
             screen.ui.feed(&e);
@@ -101,14 +116,20 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
             }
         }
         if screen.ui.dirty || screen.ui.animating {
-            screen.ui.begin(screen.window.size(), screen.window.drawable_size());
+            screen.ui.begin(drawable);
             screen.ui.clear(BG);
-            let panel = screen.window.drawable_size();
+            let panel = screen.native_panel_size();
             let exit = lobby.draw(&mut screen.ui, core.as_ref(), &mut snap, prefs, panel);
+            let button = Rect::new(screen.ui.size.0 - 124.0, 14.0, 108.0, 44.0);
+            let label = crate::window_label(screen.fullscreen());
+            let toggle = screen.ui.button("window", button, label, None, Kind::Plain, true);
             screen.ui.end();
             screen.window.gl_swap_window();
-            if exit.is_some() {
-                return Ok(exit.expect("checked"));
+            if toggle {
+                screen.switch_window();
+            }
+            if let Some(exit) = exit {
+                return Ok(exit);
             }
         }
     }
@@ -116,7 +137,13 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
 
 fn brand(ui: &mut Ui, x: f32, cy: f32) {
     ui.mark(x, cy - 18.0, 36.0);
-    ui.text("YOUYOU 远程", x + 48.0, cy, 21.0, true, INK, 0.0);
+    if ui.size.0 >= 600.0 {
+        ui.text("YOUYOU 远程", x + 48.0, cy, 21.0, true, INK, 0.0);
+    }
+}
+
+fn content(ui: &mut Ui, name: &'static str) -> f32 {
+    ui.begin_scroll(name, Rect::new(0.0, BAR, ui.size.0, (ui.size.1 - BAR).max(0.0)))
 }
 
 fn bar(ui: &mut Ui) {
@@ -135,7 +162,7 @@ fn sub_bar(ui: &mut Ui, title: &str) -> bool {
 
 /// Content column: left edge and width.
 fn column(ui: &Ui, max: f32) -> (f32, f32) {
-    let w = (ui.size.0 - 2.0 * MARGIN).min(max);
+    let w = (ui.size.0 - if ui.size.0 < 520.0 { 32.0 } else { 2.0 * MARGIN }).min(max);
     ((ui.size.0 - w) / 2.0, w)
 }
 
@@ -219,15 +246,16 @@ impl Lobby {
     fn setup(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size;
         brand(ui, MARGIN, 44.0);
-        let (x, cw) = (w / 2.0 - 300.0, 600.0);
-        let mut y = ((h - 420.0) / 2.0).max(96.0);
+        let (x, cw) = column(ui, 600.0);
+        let mut y = content(ui, "setup") + ((h - BAR - 420.0) / 2.0).max(24.0);
         ui.text("首次使用：准备签名材料", w / 2.0, y + 18.0, 28.0, true, INK, 0.5);
         y += 60.0;
         y += ui.paragraph("客户端要用官方 UU 远程电视版 3.5.0 里的请求签名材料。点下面的按钮，会从网易官网下载这个安装包，在本机提取材料，不保留安装包。",
             x, y, cw, 17.0, MUTED, 0.5) + 28.0;
         let busy = self.download.is_some();
         let label = if busy { "正在下载…" } else { "从网易官网下载并准备" };
-        if ui.button("download", Rect::new(w / 2.0 - 180.0, y, 360.0, 56.0), label, None, Kind::Primary, !busy) {
+        let bw = cw.min(360.0);
+        if ui.button("download", Rect::new((w - bw) / 2.0, y, bw, 56.0), label, None, Kind::Primary, !busy) {
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let _ = tx.send(youyou_account::download_official());
@@ -237,37 +265,44 @@ impl Lobby {
         }
         y += 84.0;
         y += ui.paragraph("也可以在终端运行 youyou import-apk <安装包路径>，导入已经下载好的安装包。", x, y, cw, 15.0, MUTED, 0.5) + 12.0;
-        ui.paragraph(&self.notice, x, y, cw, 15.0, RED, 0.5);
+        y += ui.paragraph(&self.notice, x, y, cw, 15.0, RED, 0.5);
+        ui.end_scroll(y + 24.0);
     }
 
     fn qr(&mut self, ui: &mut Ui, core: &Core, s: &Value) {
         let (w, h) = ui.size;
         brand(ui, MARGIN, 44.0);
         let cx = w / 2.0;
-        let mut y = ((h - 600.0) / 2.0).max(96.0);
+        let (x, cw) = column(ui, 600.0);
+        let top = content(ui, "qr");
+        let mut y = top + ((h - BAR - 600.0) / 2.0).max(16.0);
         let stage = s["stage"].as_str().unwrap_or("");
         ui.text("扫码登录", cx, y + 18.0, 30.0, true, INK, 0.5);
         y += 52.0;
         let detail = s["detail"].as_str().unwrap_or("");
-        y += ui.paragraph(detail, cx - 300.0, y, 600.0, 17.0, if stage == "error" { RED } else { MUTED }, 0.5) + 16.0;
-        let frame = Rect::new(cx - 150.0, y, 300.0, 300.0);
+        y += ui.paragraph(detail, x, y, cw, 17.0, if stage == "error" { RED } else { MUTED }, 0.5) + 16.0;
+        let side = (h - BAR - 16.0).min(cw).min(300.0);
+        let frame = Rect::new(cx - side / 2.0, y, side, side);
         ui.rect(frame, RADIUS, SURFACE);
         ui.outline(frame, RADIUS, 1.0, LINE);
         match s["qrUrl"].as_str().filter(|u| !u.is_empty() && stage == "login") {
             Some(url) => ui.qr(url, frame.grow(-20.0)),
             None => {
                 let text = if stage == "login" { "正在获取二维码…" } else { "二维码已失效" };
-                ui.text(text, cx, frame.y + 150.0, 17.0, false, MUTED, 0.5);
+                ui.text(text, cx, frame.center().1, 17.0, false, MUTED, 0.5);
             }
         }
-        y += 332.0;
-        if ui.button("sms-open", Rect::new(cx - 228.0, y, 220.0, 52.0), "短信验证码登录", None, Kind::Plain, true) {
+        y += side + 24.0;
+        let bw = ((cw - 16.0) / 2.0).min(220.0);
+        if ui.button("sms-open", Rect::new(cx - bw - 8.0, y, bw, 52.0), "短信验证码登录", None, Kind::Plain, true) {
             let _ = core.command("sms-open", &json!({}));
         }
-        if ui.button("qr-refresh", Rect::new(cx + 8.0, y, 220.0, 52.0), "刷新二维码", Some("refresh"), Kind::Plain, true) {
+        if ui.button("qr-refresh", Rect::new(cx + 8.0, y, bw, 52.0), "刷新二维码", Some("refresh"), Kind::Plain, true) {
             let _ = core.command("login", &json!({}));
         }
-        ui.text("非官方客户端 · 感谢 Antman2023、doke69", cx, h - 28.0, 14.0, false, MUTED, 0.5);
+        y = (y + 88.0).max(top + h - BAR - 28.0);
+        ui.text("非官方客户端 · 感谢 Antman2023、doke69", cx, y, 14.0, false, MUTED, 0.5);
+        ui.end_scroll(y + 28.0);
     }
 
     fn key(&mut self, k: char) {
@@ -282,21 +317,21 @@ impl Lobby {
     }
 
     /// Fields on the left (top in portrait) and a keypad; physical digits work too.
-    fn form(&mut self, ui: &mut Ui, title: &str, fields: &[(Field, &str, String, &str)], height: f32) -> (f32, f32, f32) {
+    fn form(&mut self, ui: &mut Ui, title: &str, fields: &[(Field, &str, String, &str)], height: f32) -> (f32, f32, f32, Option<Rect>) {
         let (w, h) = ui.size;
         for k in ui.typed.clone() {
             self.key(k);
         }
-        let (form_w, pad) = (440.0, (312.0, 318.0));
-        let wide = w > h;
-        let total = if wide { (form_w + 64.0 + pad.0, height.max(pad.1 + 80.0)) } else { (form_w, height + 40.0 + pad.1) };
-        let x = (w - total.0) / 2.0;
-        let mut y = ((h - total.1) / 2.0).max(96.0);
-        let top = y;
+        let form_w = (w - 32.0).min(440.0);
+        let wide = w >= 848.0;
+        let x = (w - if wide { 816.0 } else { form_w }) / 2.0;
+        let total = if wide { height.max(318.0) } else { height + 358.0 };
+        let mut y = content(ui, if title.is_empty() { "size" } else { "sms" }) + ((h - BAR - total) / 2.0).max(16.0);
         // The size page has its title in the bar already.
         let head = if title.is_empty() { 0.0 } else { 64.0 };
         ui.text(title, x, y + 18.0, 30.0, true, INK, 0.0);
         y += head;
+        let keys = wide.then_some(Rect::new(x + form_w + 64.0, y, 312.0, 318.0));
         for (i, (field, label, value, placeholder)) in fields.iter().enumerate() {
             let shown = if *field == Field::Country { format!("+{value}") } else { value.clone() };
             if ui.field(&format!("field/{i}"), Rect::new(x, y, form_w, 60.0), label, &shown, placeholder, self.field == *field) {
@@ -304,11 +339,16 @@ impl Lobby {
             }
             y += 72.0;
         }
-        let keys = if wide { Rect::new(x + form_w + 64.0, top + head, pad.0, pad.1) } else { Rect::new(w / 2.0 - pad.0 / 2.0, top + height + 40.0, pad.0, pad.1) };
+        (x, y, form_w, keys)
+    }
+
+    fn finish_form(&mut self, ui: &mut Ui, keys: Option<Rect>, bottom: f32) {
+        let (x, width) = column(ui, 312.0);
+        let keys = keys.unwrap_or(Rect::new(x, bottom + 24.0, width, 318.0));
         if let Some(k) = ui.keypad("keypad", keys) {
             self.key(k);
         }
-        (x, y, form_w)
+        ui.end_scroll(bottom.max(keys.y + keys.h) + 16.0);
     }
 
     fn sms(&mut self, ui: &mut Ui, core: &Core, s: &Value) {
@@ -323,7 +363,7 @@ impl Lobby {
         if !matches!(self.field, Field::Country | Field::Mobile | Field::Code) {
             self.field = Field::Mobile;
         }
-        let (x, mut y, form_w) = self.form(ui, "短信验证码登录", &fields, 440.0);
+        let (x, mut y, form_w, keys) = self.form(ui, "短信验证码登录", &fields, 440.0);
         let wait = (s["smsRetryAt"].as_i64().unwrap_or(0) - crate::now_us() / 1000 + 999) / 1000;
         self.ticking = wait > 0;
         let half = (form_w - 12.0) / 2.0;
@@ -342,7 +382,8 @@ impl Lobby {
         }
         y += 60.0;
         let detail = s["detail"].as_str().unwrap_or("");
-        ui.paragraph(detail, x, y, form_w, 15.0, if stage == "error" { RED } else { MUTED }, 0.0);
+        y += ui.paragraph(detail, x, y, form_w, 15.0, if stage == "error" { RED } else { MUTED }, 0.0);
+        self.finish_form(ui, keys, y);
     }
 
     fn home(&mut self, ui: &mut Ui, core: &Core, s: &Value, prefs: &Prefs) -> Option<Exit> {
@@ -350,20 +391,24 @@ impl Lobby {
         bar(ui);
         brand(ui, MARGIN, BAR / 2.0);
         let nickname = s["nickname"].as_str().filter(|n| !n.is_empty()).unwrap_or("账号");
-        let nickname = ui.clip(nickname, 180.0, 16.0, true);
-        let account = Rect::new(w - MARGIN - (ui.measure(&nickname, 16.0, true) + 64.0), 14.0, ui.measure(&nickname, 16.0, true) + 64.0, 44.0);
+        let nickname = if w < 540.0 { String::new() } else { ui.clip(nickname, (w - 540.0).clamp(44.0, 180.0), 16.0, true) };
+        let aw = ui.measure(&nickname, 16.0, true) + 56.0;
+        let account = Rect::new(w - 132.0 - aw, 14.0, aw, 44.0);
         if ui.button("account", account, &nickname, Some("account"), Kind::Text, true) {
             self.page = Page::Account;
         }
         let loading = s["stage"] == "loading";
-        let refresh = Rect::new(account.x - 116.0, 14.0, 108.0, 44.0);
-        if ui.button("refresh", refresh, if loading { "同步中" } else { "刷新" }, Some("refresh"), Kind::Text, !loading) {
+        let rw = if w < 420.0 { 48.0 } else { 108.0 };
+        let refresh = Rect::new(account.x - rw - 8.0, 14.0, rw, 44.0);
+        let label = if w < 420.0 { "" } else if loading { "同步中" } else { "刷新" };
+        if ui.button("refresh", refresh, label, Some("refresh"), Kind::Text, !loading) {
             self.notice.clear();
             let _ = core.command("refresh", &json!({}));
         }
 
         let (x0, cw) = column(ui, 1280.0);
-        let mut y = BAR + 32.0;
+        let top = content(ui, "home");
+        let mut y = top + 32.0;
         let mut devices = s["devices"].as_array().cloned().unwrap_or_default();
         devices.sort_by_key(|d| !online(d));
         let title = ui.text("我的电脑", x0, y + 22.0, 26.0, true, INK, 0.0);
@@ -372,8 +417,14 @@ impl Lobby {
         if ui.button("settings", settings, "串流设置", Some("settings"), Kind::Plain, true) {
             self.page = Page::Settings;
         }
-        ui.text(&summary(s, prefs), settings.x - 16.0, y + 22.0, 15.0, false, MUTED, 1.0);
-        y += 68.0;
+        let summary = summary(s, prefs);
+        if ui.measure(&summary, 15.0, false) + title + 240.0 <= cw {
+            ui.text(&summary, settings.x - 16.0, y + 22.0, 15.0, false, MUTED, 1.0);
+            y += 68.0;
+        } else {
+            y += 52.0;
+            y += ui.paragraph(&summary, x0, y, cw, 15.0, MUTED, 0.0) + 16.0;
+        }
 
         let (gap, card_h) = (20.0, 172.0);
         let cols = ((cw + gap) / 340.0).floor().max(1.0);
@@ -385,14 +436,15 @@ impl Lobby {
                 picked = Some(d.clone());
             }
         }
-        // shortcut: no scrolling; 3 columns × 3 rows fit a Y700 in landscape. Add it when someone has more computers.
         y += (devices.len() as f32 / cols).ceil() * (card_h + gap) + 4.0;
         if !self.notice.is_empty() {
             y += ui.paragraph(&self.notice, x0, y, cw, 16.0, RED, 0.0) + 4.0;
         }
         let detail = s["detail"].as_str().unwrap_or("");
-        ui.paragraph(detail, x0, y, cw, 16.0, if s["stage"] == "error" { RED } else { MUTED }, 0.0);
-        ui.text("连接后从屏幕左右边缘向内滑出菜单 · F8 / Ctrl+Alt+M 菜单 · Ctrl+Alt+Enter 切全屏", w / 2.0, h - 28.0, 14.0, false, MUTED, 0.5);
+        y += ui.paragraph(detail, x0, y, cw, 16.0, if s["stage"] == "error" { RED } else { MUTED }, 0.0);
+        y = (y + 20.0).max(top + h - BAR - 40.0);
+        y += ui.paragraph("连接后从屏幕左右边缘向内滑出菜单 · F8 / Ctrl+Alt+M 菜单 · Ctrl+Alt+Enter 切全屏", x0, y, cw, 14.0, MUTED, 0.5);
+        ui.end_scroll(y + 16.0);
         if picked.is_some() {
             self.notice.clear();
         }
@@ -405,13 +457,23 @@ impl Lobby {
             return;
         }
         let (x0, cw) = column(ui, 1100.0);
-        ui.text("改动从下一次连接开始生效", x0 + cw, BAR / 2.0, 15.0, false, MUTED, 1.0);
-        let (lw, mut y) = (150.0, BAR + 36.0);
+        if ui.size.0 >= 640.0 {
+            ui.text("串流参数从下一次连接开始生效", ui.size.0 - 148.0, BAR / 2.0, 15.0, false, MUTED, 1.0);
+        }
+        let lw = if cw < 540.0 { 100.0 } else { 150.0 };
+        let mut y = content(ui, "settings") + 28.0;
         let (x, width) = (x0 + lw, cw - lw);
         let row = |ui: &mut Ui, y: f32, title: &str| {
             ui.text(title, x0, y + 23.0, 18.0, true, INK, 0.0);
         };
         let note = |ui: &mut Ui, y: f32, text: &str| ui.paragraph(text, x, y + 8.0, width, 15.0, MUTED, 0.0) + 8.0;
+
+        row(ui, y, "UI 缩放");
+        let (pick, used) = ui.scale_chips(x, y, width, prefs.scale());
+        if let Some(percent) = pick {
+            prefs.set_scale(percent);
+        }
+        y += used + 28.0;
 
         let current = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
         let mut sizes = presets(panel.0.max(panel.1), panel.0.min(panel.1));
@@ -484,7 +546,8 @@ impl Lobby {
             prefs.pace = i == 0;
             prefs.save();
         }
-        note(ui, y + used, "流畅：每帧按顺序各显示一次，不重复不跳帧，多约 10 毫秒延迟。低延迟：总显示最新一帧，网络一抖就偶尔重复或跳帧。");
+        y += used + note(ui, y + used, "流畅：每帧按顺序各显示一次，不重复不跳帧，多约 10 毫秒延迟。低延迟：总显示最新一帧，网络一抖就偶尔重复或跳帧。");
+        ui.end_scroll(y + 28.0);
     }
 
     fn size(&mut self, ui: &mut Ui, core: &Core, s: &mut Value) {
@@ -496,7 +559,7 @@ impl Lobby {
             self.field = Field::Width;
         }
         let fields = [(Field::Width, "宽", self.width.clone(), "像素"), (Field::Height, "高", self.height.clone(), "像素")];
-        let (x, mut y, form_w) = self.form(ui, "", &fields, 266.0);
+        let (x, mut y, form_w, keys) = self.form(ui, "", &fields, 266.0);
         let half = (form_w - 12.0) / 2.0;
         if ui.button("size-cancel", Rect::new(x, y, half, 56.0), "取消", None, Kind::Plain, true) {
             self.page = Page::Settings;
@@ -513,7 +576,8 @@ impl Lobby {
         y += 72.0;
         let (text, color) = if self.notice.is_empty() { ("宽高都要是偶数，长边 320–4096，短边 180–2160。", MUTED) } else { (self.notice.as_str(), RED) };
         let text = text.to_string();
-        ui.paragraph(&text, x, y, form_w, 15.0, color, 0.0);
+        y += ui.paragraph(&text, x, y, form_w, 15.0, color, 0.0);
+        self.finish_form(ui, keys, y);
     }
 
     fn account(&mut self, ui: &mut Ui, core: &Core, s: &Value) {
@@ -523,7 +587,8 @@ impl Lobby {
         }
         let (w, h) = ui.size;
         let cx = w / 2.0;
-        let mut y = BAR + 56.0;
+        let top = content(ui, "account");
+        let mut y = top + 56.0;
         ui.rect(Rect::new(cx - 40.0, y, 80.0, 80.0), 40.0, PALE);
         ui.icon("account", cx, y + 40.0, 40.0, ACCENT);
         y += 116.0;
@@ -544,7 +609,10 @@ impl Lobby {
         }
         let about = format!("YOUYOU 远程 {} · 非官方的 Linux 客户端，与网易、联想无关。\n协议实现来自 Antman2023 和 doke69 的 Switch 客户端，感谢两位作者。",
             env!("CARGO_PKG_VERSION"));
-        ui.paragraph(&about, cx - 320.0, h - 110.0, 640.0, 14.0, MUTED, 0.5);
+        let (x, cw) = column(ui, 640.0);
+        y = (y + 88.0).max(top + h - BAR - 110.0);
+        y += ui.paragraph(&about, x, y, cw, 14.0, MUTED, 0.5);
+        ui.end_scroll(y + 24.0);
     }
 }
 
@@ -572,6 +640,41 @@ fn card(ui: &mut Ui, d: &Value, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_preset_uses_captured_desktop_at_any_window_size() {
+        for panel in [(2944, 1840), (2946, 1842), (2948, 1844)] {
+            for (window, drawable) in [((1308, 818), panel), ((1280, 800), (2880, 1800)), ((640, 400), (1440, 900))] {
+                let (_, _, (w, _)) = crate::ui::metrics(window, drawable, 150);
+                assert!(w < 900.0);
+                let sizes = presets(panel.0, panel.1);
+                assert_eq!(sizes[0], ("原生 · 2944×1840".into(), 2944, 1840));
+                assert_eq!((sizes[1].1, sizes[1].2), (2208, 1380));
+            }
+        }
+    }
+
+    #[test]
+    fn ui_scale_ini_roundtrip_and_temporary_override() {
+        let old = "desktop=1\ntouch_mouse=1\npace=0\n";
+        let mut prefs = Prefs::from_ini(old);
+        assert_eq!(prefs.scale(), 100);
+        for percent in crate::ui::UI_SCALES {
+            prefs.set_scale(percent);
+            let read = Prefs::from_ini(&prefs.ini());
+            assert!(read.desktop && read.touch_mouse && !read.pace);
+            assert_eq!(read.scale(), percent);
+        }
+        prefs.scale_override = Prefs::parse_scale("110");
+        assert_eq!(prefs.scale(), 110);
+        assert_eq!(Prefs::from_ini(&prefs.ini()).scale(), 150);
+        prefs.set_scale(125);
+        assert_eq!(prefs.scale(), 125);
+        for invalid in ["0", "105", "151", "125%", "", "65536"] {
+            assert_eq!(Prefs::parse_scale(invalid), None);
+            assert_eq!(Prefs::from_ini(&format!("ui_scale={invalid}")).scale(), 100);
+        }
+    }
+
     #[test]
     fn panel_presets() {
         let p: Vec<_> = presets(3040, 1904).into_iter().map(|p| (p.1, p.2)).collect();
