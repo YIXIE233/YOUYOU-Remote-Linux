@@ -13,9 +13,18 @@ struct Transfer {
     plain: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Focus {
+    #[default]
+    Active,
+    Lost,
+    Switching,
+}
+
 #[derive(Default)]
 pub struct Clipboard {
     enabled: bool,
+    pub focus: Focus,
     generation: u64,
     baseline: bool,
     read_on_ready: bool,
@@ -35,7 +44,21 @@ impl Clipboard {
 
     fn session(&mut self, generation: u64) {
         if self.generation != generation {
-            *self = Self { enabled: self.enabled, generation, baseline: true, ..Self::default() };
+            *self = Self { enabled: self.enabled, focus: self.focus, generation, baseline: true, ..Self::default() };
+        }
+    }
+
+    pub fn switching_window(&mut self) {
+        if self.focus == Focus::Active {
+            self.focus = Focus::Switching;
+        }
+    }
+
+    pub fn after_pump(&mut self, focused: impl FnOnce() -> bool) {
+        // A fullscreen change can keep focus without generating FocusGained.
+        if self.focus == Focus::Switching && focused() {
+            self.focus = Focus::Active;
+            self.read_on_ready = true;
         }
     }
 
@@ -113,15 +136,28 @@ mod sdl {
         }
     }
 
+    fn paste_key(key: Scancode, mods: Mod) -> bool {
+        (key == Scancode::V && mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD))
+            || (key == Scancode::Insert && mods.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
+    }
+
+    #[test]
+    fn local_shortcuts_do_not_flush_clipboard() {
+        let ctrl_alt = Mod::LCTRLMOD | Mod::LALTMOD;
+        for key in [Scancode::Return, Scancode::KpEnter, Scancode::M] {
+            assert!(!paste_key(key, ctrl_alt));
+        }
+        assert!(paste_key(Scancode::V, Mod::RCTRLMOD));
+        assert!(paste_key(Scancode::Insert, Mod::LSHIFTMOD));
+    }
+
     impl Clipboard {
         pub fn from_env() -> Self {
             Self::new(std::env::var("YY_CLIPBOARD").ok().as_deref())
         }
 
         pub fn paste(&mut self, core: &Core, screen: &Screen, key: Scancode, mods: Mod) {
-            if (key == Scancode::V && mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD))
-                || (key == Scancode::Insert && mods.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
-            {
+            if paste_key(key, mods) {
                 self.event(core, screen);
             }
         }
@@ -142,7 +178,7 @@ mod sdl {
             if self.generation == 0 {
                 return;
             }
-            let focused = screen.window.has_input_focus();
+            let focused = self.focus == super::Focus::Active && screen.window.has_input_focus();
             let clipboard = screen.video.clipboard();
             let write = |s: &str| clipboard.set_clipboard_text(s).is_ok();
             for _ in 0..8 {
@@ -234,6 +270,22 @@ mod tests {
         state.accept_transfer(transfer("retry", 0));
         assert_eq!(state.apply(true, |_| true), Some((0, true)));
         assert!(!state.local("retry"));
+    }
+
+    #[test]
+    fn focus_loss_survives_reconnect_and_window_switch_can_keep_focus() {
+        let mut state = stream();
+        state.switching_window();
+        state.after_pump(|| false);
+        assert!(state.focus == Focus::Switching);
+        state.after_pump(|| true);
+        assert!(state.focus == Focus::Active);
+        assert!(state.read_on_ready);
+        state.focus = Focus::Lost;
+        state.session(2);
+        state.switching_window();
+        state.after_pump(|| panic!());
+        assert!(state.focus == Focus::Lost);
     }
 
     #[test]

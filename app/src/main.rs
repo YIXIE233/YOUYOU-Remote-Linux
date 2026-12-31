@@ -15,7 +15,7 @@ use sdl2::controller::{Button, GameController};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Scancode;
 use sdl2::mouse::MouseWheelDirection;
-use sdl2::video::{GLProfile, SwapInterval};
+use sdl2::video::{FullscreenType, GLProfile, SwapInterval};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ const USAGE: &str = "用法：
   youyou import-apk <官方电视版 APK> | import-key <signing.key> | download-key
 环境变量：YY_PACE=1|0 临时盖过界面里的画面节奏（流畅|低延迟）；YY_VSYNC=1 低延迟时也开垂直同步；YY_TOUCH=mouse|touch、YY_DESKTOP=1|0 临时盖过界面里的触屏和专用桌面设置；
   YY_AUTO_SUPER=1|0 临时覆盖 app.ini 的 auto_super_screen 和 auto_super_screen.<设备 ID>（专用桌面不生效）；
-  connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
+  YY_UI_SCALE=100|110|125|150 临时设置界面缩放；connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
 const TOUCH_MOUSE: u32 = u32::MAX; // SDL_TOUCH_MOUSEID: mouse events synthesized from touch
 /// A touch starting this close to the left or right edge (dp) and moving this far in opens the menu.
 const EDGE: f32 = 24.0;
@@ -188,7 +188,7 @@ fn online(device: &Value) -> bool {
 }
 
 /// The app's own choices (upstream keeps the stream settings in its config.ini),
-/// saved as app.ini in the state directory. YY_DESKTOP, YY_TOUCH and YY_PACE override them.
+/// saved as app.ini in the state directory.
 struct Prefs {
     /// Ask the computer for a dedicated virtual screen (upstream's secondScreen).
     desktop: bool,
@@ -198,6 +198,12 @@ struct Prefs {
     touch_mouse: bool,
     /// Frame pacer ("流畅", the default): every picture in order, one per refresh.
     pace: bool,
+    ui_scale: u16,
+    desktop_override: Option<bool>,
+    touch_override: Option<bool>,
+    pace_override: Option<bool>,
+    scale_override: Option<u16>,
+    other_lines: Vec<String>,
     path: Option<PathBuf>,
 }
 
@@ -205,49 +211,120 @@ impl Prefs {
     fn load() -> Self {
         let path = youyou_account::state_dir().ok().map(|d| d.join("app.ini"));
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        Self::from_ini(path, &text)
-    }
-    fn from_ini(path: Option<PathBuf>, text: &str) -> Self {
-        let saved = |key: &str| text.lines().any(|l| l.trim() == format!("{key}=1"));
+        let mut prefs = Self::from_ini(&text);
         let env = |key: &str, on: &str| std::env::var(key).ok().map(|v| v == on);
-        Self {
-            desktop: env("YY_DESKTOP", "1").unwrap_or_else(|| saved("desktop")),
-            auto_super_screen: saved("auto_super_screen"),
-            auto_super_by_device: text.lines().filter_map(|line| {
-                let (id, value) = line.trim().strip_prefix("auto_super_screen.")?.rsplit_once('=')?;
-                (!id.is_empty() && matches!(value, "0" | "1")).then(|| (id.to_owned(), value == "1"))
-            }).collect(),
-            touch_mouse: env("YY_TOUCH", "mouse").unwrap_or_else(|| saved("touch_mouse")),
-            pace: env("YY_PACE", "1").unwrap_or_else(|| !text.lines().any(|l| l.trim() == "pace=0")),
-            path,
+        prefs.desktop_override = env("YY_DESKTOP", "1");
+        prefs.touch_override = env("YY_TOUCH", "mouse");
+        prefs.pace_override = env("YY_PACE", "1");
+        prefs.scale_override = std::env::var("YY_UI_SCALE").ok().as_deref().and_then(Self::parse_scale);
+        prefs.path = path;
+        prefs
+    }
+    fn parse_scale(value: &str) -> Option<u16> {
+        value.parse().ok().filter(|v| ui::UI_SCALES.contains(v))
+    }
+    fn from_ini(text: &str) -> Self {
+        let mut prefs = Self {
+            desktop: false,
+            touch_mouse: false,
+            pace: true,
+            ui_scale: 100,
+            auto_super_screen: false,
+            auto_super_by_device: BTreeMap::new(),
+            desktop_override: None,
+            touch_override: None,
+            pace_override: None,
+            scale_override: None,
+            other_lines: Vec::new(),
+            path: None,
+        };
+        for line in text.lines() {
+            match line.trim().rsplit_once('=') {
+                Some(("desktop", v)) => prefs.desktop = v == "1",
+                Some(("touch_mouse", v)) => prefs.touch_mouse = v == "1",
+                Some(("pace", v)) => prefs.pace = v != "0",
+                Some(("ui_scale", v)) => prefs.ui_scale = Self::parse_scale(v).unwrap_or(100),
+                Some(("auto_super_screen", v)) => prefs.auto_super_screen = v == "1",
+                Some((key, v @ ("0" | "1"))) => {
+                    if let Some(id) = key.strip_prefix("auto_super_screen.").filter(|id| !id.is_empty()) {
+                        prefs.auto_super_by_device.insert(id.into(), v == "1");
+                    } else {
+                        prefs.other_lines.push(line.into());
+                    }
+                }
+                _ => prefs.other_lines.push(line.into()),
+            }
         }
+        prefs
     }
     fn auto_super_for(&self, device: &str, override_value: Option<&str>) -> bool {
-        !self.desktop && match override_value {
+        !self.desktop() && match override_value {
             Some("1") => true,
             Some("0") => false,
             _ => self.auto_super_by_device.get(device).copied().unwrap_or(self.auto_super_screen),
         }
     }
+    fn desktop(&self) -> bool {
+        self.desktop_override.unwrap_or(self.desktop)
+    }
+    fn touch_mouse(&self) -> bool {
+        self.touch_override.unwrap_or(self.touch_mouse)
+    }
+    fn set_touch_mouse(&mut self, on: bool) {
+        self.touch_override = None;
+        self.touch_mouse = on;
+        self.save();
+    }
+    fn pace(&self) -> bool {
+        self.pace_override.unwrap_or(self.pace)
+    }
+    fn scale(&self) -> u16 {
+        self.scale_override.unwrap_or(self.ui_scale)
+    }
+    fn set_scale(&mut self, percent: u16) {
+        self.scale_override = None;
+        self.ui_scale = percent;
+        self.save();
+    }
+    fn ini(&self) -> String {
+        let mut text = format!("desktop={}\ntouch_mouse={}\npace={}\nui_scale={}\nauto_super_screen={}\n",
+            self.desktop as u8, self.touch_mouse as u8, self.pace as u8, self.ui_scale, self.auto_super_screen as u8);
+        for (device, enabled) in &self.auto_super_by_device {
+            text.push_str(&format!("auto_super_screen.{device}={}\n", *enabled as u8));
+        }
+        for line in &self.other_lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
     fn save(&self) {
         if let Some(p) = &self.path {
-            let mut text = format!("desktop={}\ntouch_mouse={}\npace={}\nauto_super_screen={}\n",
-                self.desktop as u8, self.touch_mouse as u8, self.pace as u8, self.auto_super_screen as u8);
-            for (device, enabled) in &self.auto_super_by_device {
-                text.push_str(&format!("auto_super_screen.{device}={}\n", *enabled as u8));
+            if let Err(e) = std::fs::write(p, self.ini()) {
+                eprintln!("保存界面设置失败: {e}");
             }
-            let _ = std::fs::write(p, text);
         }
     }
 }
 
-/// The fullscreen window, shared by the pages and the stream.
+fn fullscreen_key(e: &Event) -> bool {
+    use sdl2::keyboard::Mod;
+    matches!(e, Event::KeyDown { scancode: Some(Scancode::Return | Scancode::KpEnter), keymod, .. }
+        if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD))
+}
+
+fn window_label(fullscreen: bool) -> &'static str {
+    if fullscreen { "切换窗口" } else { "切换全屏" }
+}
+
+/// The window shared by the pages and the stream.
 struct Screen {
     // GL objects first: they are dropped before the context they live in.
     renderer: video::Renderer,
     ui: ui::Ui,
     _context: sdl2::video::GLContext,
     window: sdl2::video::Window,
+    panel: (u32, u32),
     pump: sdl2::EventPump,
     mouse: sdl2::mouse::MouseUtil,
     events: sdl2::EventSubsystem,
@@ -272,13 +349,16 @@ impl Screen {
         if std::env::var_os("SDL_VIDEO_WAYLAND_WMCLASS").is_none() {
             std::env::set_var("SDL_VIDEO_WAYLAND_WMCLASS", "youyou-linux");
         }
+        if std::env::var_os("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR").is_none() {
+            sdl2::hint::set("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR", "1");
+        }
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let attr = video.gl_attr();
         attr.set_context_profile(GLProfile::GLES);
         attr.set_context_version(3, 0);
         attr.set_depth_size(0);
-        let window = video
+        let mut window = video
             .window("YOUYOU 远程", 1280, 800)
             .opengl()
             .allow_highdpi()
@@ -287,6 +367,12 @@ impl Screen {
             .build()
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
+        // Capture the fullscreen desktop once. A window resize must never change stream presets.
+        let panel = window.drawable_size();
+        // Keep at least 360×240 dp for the pinned controls at the largest UI scale.
+        let (_, unit, _) = ui::metrics(window.size(), panel, 150);
+        window.set_minimum_size((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
+            .map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
         // but at 120 fps on 120 Hz swap interval 1 holds each picture one more refresh
         // (tools/results/20261102-pacing.txt). stream() sets it per session.
@@ -317,6 +403,7 @@ impl Screen {
             ui,
             _context: context,
             window,
+            panel,
             pump: sdl.event_pump()?,
             mouse: sdl.mouse(),
             events,
@@ -327,6 +414,34 @@ impl Screen {
             video,
             _sdl: sdl,
         })
+    }
+
+    fn native_panel_size(&self) -> (u32, u32) {
+        self.panel
+    }
+
+    fn fullscreen(&self) -> bool {
+        self.window.fullscreen_state() != FullscreenType::Off
+    }
+
+    fn toggle_fullscreen(&mut self) -> Result<bool, String> {
+        let next = if self.fullscreen() { FullscreenType::Off } else { FullscreenType::Desktop };
+        self.window.set_fullscreen(next)?;
+        Ok(self.fullscreen())
+    }
+
+    fn switch_window(&mut self) {
+        self.ui.cancel_pointer();
+        if let Err(e) = self.toggle_fullscreen() {
+            eprintln!("切换窗口模式失败: {e}");
+        }
+        self.ui.dirty = true;
+    }
+
+    fn geometry(&mut self, percent: u16) -> ((u32, u32), (u32, u32)) {
+        let (size, drawable) = (self.window.size(), self.window.drawable_size());
+        self.ui.resize(size, drawable, percent);
+        (size, drawable)
     }
 
     /// Opens the first pad plugged in; what to tell the host when it goes.
@@ -455,13 +570,13 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
     while Frame::acquire().is_some() {} // a picture the last stream left untaken
     if let Some(core) = core {
         let auto_super = prefs.auto_super_for(device["device_id"].as_str().unwrap_or(""), std::env::var("YY_AUTO_SUPER").ok().as_deref());
-        core.command("connect", &json!({"deviceId": device["device_id"], "secondScreen": prefs.desktop, "autoSuperScreen": auto_super}))
+        core.command("connect", &json!({"deviceId": device["device_id"], "secondScreen": prefs.desktop(), "autoSuperScreen": auto_super}))
             .map_err(|e| e.to_string())?;
     }
     let alias = device["alias"].as_str().unwrap_or("电脑").to_string();
     let mut clipboard = clipboard::Clipboard::from_env();
     let mut input = input::InputState::default();
-    input.set_desktop_mouse(prefs.touch_mouse);
+    input.set_desktop_mouse(prefs.touch_mouse());
     let mut shown: Option<Frame> = None;
     let mut stats = Stats::default();
     let mut snap = core.map_or(Value::Null, Core::snapshot);
@@ -472,7 +587,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
     // A touch that started at a screen edge: never sent to the host, it may open the menu.
     let mut edge: Option<((i64, i64), f32)> = None;
     let mut combo = (false, false); // the pad's Select and Start held
-    let pace = prefs.pace;
+    let pace = prefs.pace();
     let swap = if pace || screen.vsync { SwapInterval::VSync } else { SwapInterval::Immediate };
     screen.video.gl_set_swap_interval(swap)?;
     let mut backlog = false; // pictures still waiting for the pacer
@@ -487,10 +602,9 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             cursor = Some(menu || waiting);
             screen.mouse.show_cursor(menu || waiting);
         }
-        let (w, h) = screen.window.size();
-        let drawable = screen.window.drawable_size();
-        let view = video::fit(shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height)), drawable);
-        let local = |x: i32, y: i32| (x as f32 / w as f32, y as f32 / h as f32);
+        let (mut size, mut drawable) = screen.geometry(prefs.scale());
+        let picture = shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height));
+        let mut view = video::fit(picture, drawable);
         let (mut fresh, mut pointer, mut pad_moved) = (false, None, false);
         let timeout = match (overlay, screen.ui.dirty, screen.ui.animating) {
             _ if backlog => 0,
@@ -500,6 +614,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         };
         let first = screen.pump.wait_event_timeout(timeout);
         let events: Vec<Event> = first.into_iter().chain(screen.pump.poll_iter()).collect();
+        clipboard.after_pump(|| screen.window.has_input_focus());
         for event in events {
             if let Some(v) = screen.plug(&event) {
                 send(v);
@@ -513,30 +628,39 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     fresh = true;
                     continue;
                 }
-                Event::Window { win_event: WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
-                    redraw = true;
-                    continue;
-                }
                 Event::ClipboardUpdate { .. } | Event::Window { win_event: WindowEvent::FocusGained, .. } => {
+                    if matches!(event, Event::Window { .. }) {
+                        clipboard.focus = clipboard::Focus::Active;
+                    }
                     if let Some(core) = core {
                         clipboard.event(core, screen);
                     }
                     continue;
                 }
-                Event::Window { win_event: WindowEvent::FocusLost, .. } => {
+                Event::Window { win_event, .. } if matches!(win_event, WindowEvent::FocusLost | WindowEvent::Leave) => {
+                    if *win_event == WindowEvent::FocusLost {
+                        clipboard.focus = clipboard::Focus::Lost;
+                    }
                     release(core, &mut input);
+                    (pointer, edge, pad_moved, combo) = (None, None, false, (false, false));
+                    screen.ui.cancel_pointer();
                     continue;
                 }
-                // Ctrl+Alt+Return toggles fullscreen/windowed (matches uuremote-viewer).
-                Event::KeyDown { scancode: Some(Scancode::Return), keymod, repeat: false, .. }
-                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD)
-                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD) =>
-                {
-                    let next = match screen.window.fullscreen_state() {
-                        sdl2::video::FullscreenType::Off => sdl2::video::FullscreenType::Desktop,
-                        _ => sdl2::video::FullscreenType::Off,
-                    };
-                    let _ = screen.window.set_fullscreen(next);
+                e if fullscreen_key(e) || matches!(e, Event::Window {
+                    win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, ..
+                }) => {
+                    if fullscreen_key(e) {
+                        if matches!(e, Event::KeyDown { repeat: true, .. }) {
+                            continue;
+                        }
+                        release(core, &mut input);
+                        (edge, pad_moved, combo) = (None, false, (false, false));
+                        clipboard.switching_window();
+                        screen.switch_window();
+                    }
+                    (size, drawable) = screen.geometry(prefs.scale());
+                    view = video::fit(picture, drawable);
+                    pointer = None;
                     redraw = true;
                     continue;
                 }
@@ -569,7 +693,8 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 screen.ui.feed(&event);
                 continue;
             }
-            let width = w as f32;
+            let width = size.0.max(1) as f32;
+            let local = |x: i32, y: i32| (x as f32 / width, y as f32 / size.1.max(1) as f32);
             match event {
                 Event::FingerDown { touch_id, finger_id, x, .. }
                     if touch_id != -1 && shown.is_some() && (x * width < EDGE || x * width > width - EDGE) =>
@@ -719,7 +844,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         }
         let mut action = None;
         if overlay {
-            screen.ui.begin(screen.window.size(), drawable);
+            screen.ui.begin(drawable);
             if waiting && !menu {
                 let title = if stage == "reconnecting" { format!("正在重新连接 {alias}") } else { format!("正在连接 {alias}") };
                 if menu::status(&mut screen.ui, &title, snap["detail"].as_str().unwrap_or(""), false) {
@@ -727,7 +852,8 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
             }
             let picked;
-            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, input.desktop_mouse.is_some());
+            let fullscreen = screen.fullscreen();
+            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs, fullscreen);
             action = action.or(picked);
             screen.ui.end();
         }
@@ -740,13 +866,23 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 
         match action {
             Some(menu::Action::Close) => (menu, redraw) = (false, true),
+            Some(menu::Action::ToggleFullscreen) => {
+                release(core, &mut input);
+                (edge, combo) = (None, (false, false));
+                clipboard.switching_window();
+                screen.switch_window();
+                redraw = true;
+            }
+            Some(menu::Action::UiScale(percent)) => {
+                prefs.set_scale(percent);
+                redraw = true;
+            }
             Some(menu::Action::Disconnect) => {
                 stats.print(core);
                 return Ok(End::User);
             }
             Some(menu::Action::Touch(on)) => {
-                prefs.touch_mouse = on;
-                prefs.save();
+                prefs.set_touch_mouse(on);
                 input.set_desktop_mouse(on).into_iter().for_each(send);
             }
             Some(menu::Action::Screen(id)) => {
@@ -789,16 +925,14 @@ mod tests {
     }
     #[test]
     fn auto_super_is_opt_in_and_device_specific() {
-        let mut prefs = Prefs::from_ini(None, "pace=1\nauto_super_screen.pc=1\n");
-        prefs.desktop = false;
+        let mut prefs = Prefs::from_ini("pace=1\nauto_super_screen.pc=1\n");
         assert!(!prefs.auto_super_for("other", None));
         assert!(prefs.auto_super_for("pc", None));
         assert!(!prefs.auto_super_for("pc", Some("0")));
         assert!(prefs.auto_super_for("other", Some("1")));
         prefs.desktop = true;
         assert!(!prefs.auto_super_for("pc", Some("1")));
-        let mut prefs = Prefs::from_ini(None, "auto_super_screen=1\nauto_super_screen.pc=0\n");
-        prefs.desktop = false;
+        let prefs = Prefs::from_ini("auto_super_screen=1\nauto_super_screen.pc=0\n");
         assert!(!prefs.auto_super_for("pc", None));
         assert!(prefs.auto_super_for("other", None));
     }

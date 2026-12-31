@@ -6,6 +6,8 @@ use serde_json::Value;
 pub enum Action {
     Close,
     Disconnect,
+    ToggleFullscreen,
+    UiScale(u16),
     Touch(bool),
     /// Stream this host screen id instead.
     Screen(i64),
@@ -18,15 +20,22 @@ pub enum Action {
 const WIDTH: f32 = 420.0;
 const PAD: f32 = 28.0;
 
+fn drawer_layout(panel: Rect) -> (Rect, Rect) {
+    let (header, gap, button) = if panel.h < 400.0 { (48.0, 8.0, 44.0) } else { (74.0, PAD, 56.0) };
+    let footer = Rect::new(panel.x + PAD, panel.h - gap - button, panel.w - 2.0 * PAD, button);
+    let body = Rect::new(panel.x, header, panel.w, (footer.y - header - 8.0).max(0.0));
+    (body, footer)
+}
+
 /// The drawer sliding in from the left (`side` < 0) or right edge. Returns how
 /// far it is out (0 = gone, so the caller can stop drawing) and what was picked.
-pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, touch_mouse: bool) -> (f32, Option<Action>) {
+pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, prefs: &crate::Prefs, fullscreen: bool) -> (f32, Option<Action>) {
     let t = ui.tween("drawer", open as u8 as f32, if open { 240.0 } else { 200.0 });
     if t <= 0.0 {
         return (0.0, None);
     }
     let (w, h) = ui.size;
-    let pw = WIDTH.min(w - 40.0);
+    let pw = WIDTH.min(w);
     let x = if side < 0.0 { -pw * (1.0 - t) } else { w - pw * t };
     let panel = Rect::new(x, 0.0, pw, h);
     ui.rect(Rect::new(0.0, 0.0, w, h), 0.0, alpha(BLACK, 0.32 * t));
@@ -36,23 +45,21 @@ pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, touch_
         action = Some(Action::Close);
     }
 
-    let (x, cw) = (x + PAD, pw - 2.0 * PAD);
-    let mut y = PAD + 8.0;
+    let (body, footer) = drawer_layout(panel);
+    let (x, cw) = (footer.x, footer.w);
     let name = ui.clip(alias, cw, 24.0, true);
-    ui.text(&name, x, y + 14.0, 24.0, true, INK, 0.0);
-    y += 46.0;
+    ui.text(&name, x, body.y / 2.0, 24.0, true, INK, 0.0);
+    let mut y = ui.begin_scroll("drawer", body) + 8.0;
     let (m, n) = (&s["media"], &s["network"]);
     // `play` has no upstream snapshot.
     if m["width"].is_u64() {
         let codec = m["codec"].as_str().unwrap_or("").to_uppercase();
         let line = format!("{codec} · {}×{} · {:.0} 帧", m["width"], m["height"], m["fps"].as_f64().unwrap_or(0.0));
-        ui.text(&line, x, y + 10.0, 16.0, false, MUTED, 0.0);
-        y += 30.0;
+        y += ui.paragraph(&line, x, y, cw, 16.0, MUTED, 0.0) + 4.0;
         let f = |v: &Value| v.as_f64().unwrap_or(0.0);
         let line = format!("解码 {:.1} ms · 往返 {:.0} ms · {:.0} Mbps · 丢包 {:.1}%", f(&m["decodeMs"]), f(&n["rttMs"]),
             f(&n["bitrateMbps"]), f(&n["lossPercent"]));
-        ui.text(&line, x, y + 10.0, 16.0, false, MUTED, 0.0);
-        y += 44.0;
+        y += ui.paragraph(&line, x, y, cw, 16.0, MUTED, 0.0) + 18.0;
     }
     ui.rect(Rect::new(x, y, cw, 1.0), 0.0, LINE);
     y += 28.0;
@@ -77,7 +84,7 @@ pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, touch_
     ui.text("触屏", x, y + 10.0, 17.0, true, INK, 0.0);
     y += 32.0;
     let labels = ["多点触控".to_string(), "桌面鼠标".to_string()];
-    let (pick, used) = ui.chips("menu/touch", x, y, cw, &labels, Some(touch_mouse as usize));
+    let (pick, used) = ui.chips("menu/touch", x, y, cw, &labels, Some(prefs.touch_mouse() as usize));
     if let Some(i) = pick {
         action = Some(Action::Touch(i == 1));
     }
@@ -107,17 +114,31 @@ pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, touch_
     y += 32.0;
     // GameViewer answers 508 to modes 2 and 3 while its virtual display is up (tools/results/20261102-input.txt).
     if d["virtual"] == true {
-        ui.paragraph("专用桌面下电脑不接受隐私屏保和关闭显示屏，要用请在设置里关掉专用桌面再连接。", x, y + 8.0, cw, 14.0, MUTED, 0.0);
+        y += 8.0 + ui.paragraph("专用桌面下电脑不接受隐私屏保和关闭显示屏，要用请在设置里关掉专用桌面再连接。", x, y + 8.0, cw, 14.0, MUTED, 0.0);
     } else {
-        privacy(ui, x, y, cw, &s["privacy"], &mut action);
+        y += privacy(ui, x, y, cw, &s["privacy"], &mut action);
     }
 
+    y += 32.0;
+    ui.text("UI 缩放", x, y + 10.0, 17.0, true, INK, 0.0);
+    y += 32.0;
+    let (pick, used) = ui.scale_chips(x, y, cw, prefs.scale());
+    if let Some(percent) = pick {
+        action = Some(Action::UiScale(percent));
+    }
+    y += used + 24.0;
+    if ui.button("menu/window", Rect::new(x, y, cw, 48.0), crate::window_label(fullscreen), None, Kind::Plain, true) {
+        action = Some(Action::ToggleFullscreen);
+    }
+    ui.end_scroll(y + 64.0);
+
     let half = (cw - 12.0) / 2.0;
-    let bottom = h - PAD - 56.0;
-    if ui.button("menu/close", Rect::new(x, bottom, half, 56.0), "继续串流", None, Kind::Plain, true) {
+    let left = Rect { w: half, ..footer };
+    let right = Rect { x: x + half + 12.0, ..left };
+    if ui.button("menu/close", left, "继续串流", None, Kind::Plain, true) {
         action = Some(Action::Close);
     }
-    if ui.button("menu/disconnect", Rect::new(x + half + 12.0, bottom, half, 56.0), "断开连接", Some("exit"), Kind::Danger, true) {
+    if ui.button("menu/disconnect", right, "断开连接", (half >= 124.0).then_some("exit"), Kind::Danger, true) {
         action = Some(Action::Disconnect);
     }
     (t, action.filter(|_| open))
@@ -149,7 +170,7 @@ fn screen_labels(list: &[Value]) -> (Vec<String>, Vec<i64>) {
 }
 
 /// The three privacy chips and the host's last answer under them.
-fn privacy(ui: &mut Ui, x: f32, y: f32, cw: f32, p: &Value, action: &mut Option<Action>) {
+fn privacy(ui: &mut Ui, x: f32, y: f32, cw: f32, p: &Value, action: &mut Option<Action>) -> f32 {
     let labels = ["正常显示".to_string(), "隐私屏保".to_string(), "关闭显示屏".to_string()];
     let mode = if p["pending"] == true { &p["requested"] } else { &p["mode"] };
     let chosen = mode.as_u64().filter(|m| (1..=3).contains(m) && (p["known"] == true || p["pending"] == true));
@@ -157,21 +178,24 @@ fn privacy(ui: &mut Ui, x: f32, y: f32, cw: f32, p: &Value, action: &mut Option<
     if let Some(i) = pick {
         *action = Some(Action::Privacy(i as u32 + 1));
     }
-    ui.paragraph(p["notice"].as_str().unwrap_or(""), x, y + used + 8.0, cw, 14.0, MUTED, 0.0);
+    let notice = p["notice"].as_str().unwrap_or("");
+    used + if notice.is_empty() { 0.0 } else { 8.0 + ui.paragraph(notice, x, y + used + 8.0, cw, 14.0, MUTED, 0.0) }
 }
 
 /// The panel shown while connecting or reconnecting; true when cancelled.
 pub fn status(ui: &mut Ui, title: &str, detail: &str, error: bool) -> bool {
     let (w, h) = ui.size;
-    let (pw, ph) = (480.0, 236.0);
+    let (pw, ph) = ((w - 24.0).min(480.0), (h - 16.0).min(236.0));
     let r = Rect::new(((w - pw) / 2.0).round(), ((h - ph) / 2.0).round(), pw, ph);
     ui.rect(r, RADIUS + 2.0, SURFACE);
     let title = ui.clip(title, pw - 64.0, 22.0, true);
     ui.text(&title, r.x + 32.0, r.y + 48.0, 22.0, true, INK, 0.0);
     // Upstream's reconnect text names the Switch's B button; the pad's B works here too.
     let detail = detail.trim_end_matches("，B 取消");
-    ui.paragraph(detail, r.x + 32.0, r.y + 76.0, pw - 64.0, 16.0, if error { RED } else { MUTED }, 0.0);
-    ui.button("status/cancel", Rect::new(r.x + pw - 32.0 - 140.0, r.y + ph - 32.0 - 52.0, 140.0, 52.0), "取消", None, Kind::Plain, true)
+    let y = ui.begin_scroll("status", Rect::new(r.x, r.y + 68.0, pw, (ph - 148.0).max(0.0)));
+    let used = ui.paragraph(detail, r.x + 32.0, y, pw - 64.0, 16.0, if error { RED } else { MUTED }, 0.0);
+    ui.end_scroll(y + used);
+    ui.button("status/cancel", Rect::new(r.x + pw - 32.0 - 140.0, r.y + ph - 72.0, 140.0, 52.0), "取消", None, Kind::Plain, true)
         || ui.back
 }
 
@@ -179,6 +203,25 @@ pub fn status(ui: &mut Ui, title: &str, detail: &str, error: bool) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn drawer_body_stops_above_pinned_footer_at_every_scale() {
+        use crate::ui::{metrics, scroll_offset, UI_SCALES};
+        for (window, drawable) in [((1308, 818), (2944, 1840)), ((1280, 800), (1280, 800)),
+            ((1280, 800), (2880, 1800)), ((540, 360), (1215, 810))] {
+            for percent in UI_SCALES {
+                let (_, _, (w, h)) = metrics(window, drawable, percent);
+                let (body, footer) = drawer_layout(Rect::new(0.0, 0.0, WIDTH.min(w), h));
+                assert!(body.y >= 48.0 && body.h > 48.0);
+                assert!(body.y + body.h + 7.9 <= footer.y && footer.y + footer.h <= h);
+                assert!(footer.w > 200.0 && footer.h >= 44.0);
+                assert_eq!(scroll_offset(-10.0, 1200.0, body.h), 0.0);
+                let end = scroll_offset(5000.0, 1200.0, body.h);
+                assert!((body.y - end + 1200.0 - (body.y + body.h)).abs() < 0.001);
+                assert_eq!(scroll_offset(end, 48.0, body.h), 0.0);
+            }
+        }
+    }
+
     #[test]
     fn screen_labels_number_monitors_only() {
         let list = [
