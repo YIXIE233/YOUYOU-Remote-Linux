@@ -39,13 +39,12 @@ pub const BLACK: Rgba = rgb(0x000000);
 pub const WHITE: Rgba = rgb(0xFFFFFF);
 /// Corner radius of buttons, fields and cards: small on purpose.
 pub const RADIUS: f32 = 6.0;
-/// Lenovo Xiaoxin Pad Pro 12.7 2025 (TB375FC): 2944x1840 on 12.7 inches (~273 PPI).
-const PANEL_PPI: f32 = 273.0;
 pub const UI_SCALES: [u16; 4] = [100, 110, 125, 150];
 
-pub(crate) fn metrics(window: (u32, u32), drawable: (u32, u32), percent: u16) -> (f32, f32, (f32, f32)) {
+pub(crate) fn metrics(window: (u32, u32), drawable: (u32, u32), density_scale: f32, percent: u16) -> (f32, f32, (f32, f32)) {
     let compositor = drawable.0 as f32 / window.0.max(1) as f32;
-    let base = (PANEL_PPI / 160.0).max(compositor);
+    // Honour an explicit desktop scale, even if physical DPI suggests a larger UI.
+    let base = if compositor > 1.05 { compositor } else { density_scale.max(compositor) };
     let scale = base * (percent as f32 / 100.0);
     (scale, compositor / scale, (drawable.0 as f32 / scale, drawable.1 as f32 / scale))
 }
@@ -412,8 +411,8 @@ impl Ui {
     }
 
     /// Update before feeding any more events, including events in the same resize batch.
-    pub fn resize(&mut self, window: (u32, u32), drawable: (u32, u32), percent: u16) {
-        let next = metrics(window, drawable, percent);
+    pub fn resize(&mut self, window: (u32, u32), drawable: (u32, u32), density_scale: f32, percent: u16) {
+        let next = metrics(window, drawable, density_scale, percent);
         if (self.scale, self.unit, self.size) != next {
             (self.scale, self.unit, self.size) = next;
             self.cancel_pointer();
@@ -963,12 +962,12 @@ mod tests {
     fn fractional_panel_scale_and_pointer_units() {
         for (percent, width, height) in [(100, 1308.0, 817.5), (110, 1189.091, 743.182),
             (125, 1046.4, 654.0), (150, 872.0, 545.0)] {
-            let (scale, unit, (w, h)) = metrics((1308, 818), (2944, 1840), percent);
+            let (scale, unit, (w, h)) = metrics((1308, 818), (2944, 1840), 3.0, percent);
             assert!((w - width).abs() < 0.01 && (h - height).abs() < 0.01);
             assert!((scale * unit - 2944.0 / 1308.0).abs() < 0.0001);
             assert!((w / 2.0 - 654.0 * unit).abs() < 0.001);
         }
-        let (scale, unit, _) = metrics((1280, 800), (1280, 800), 150);
+        let (scale, unit, _) = metrics((1280, 800), (1280, 800), 273.0 / 160.0, 150);
         assert_eq!(scale, 273.0 / 160.0 * 1.5);
         assert_eq!(unit, 1.0 / scale);
     }

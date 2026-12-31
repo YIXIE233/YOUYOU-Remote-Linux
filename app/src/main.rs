@@ -4,6 +4,7 @@
 mod bridge;
 mod clip;
 mod clipboard;
+mod display;
 mod input;
 mod lobby;
 mod menu;
@@ -31,7 +32,8 @@ const USAGE: &str = "用法：
   youyou import-apk <官方电视版 APK> | import-key <signing.key> | download-key
 环境变量：YY_PACE=1|0 临时盖过界面里的画面节奏（流畅|低延迟）；YY_VSYNC=1 低延迟时也开垂直同步；YY_TOUCH=mouse|touch、YY_DESKTOP=1|0 临时盖过界面里的触屏和专用桌面设置；
   YY_AUTO_SUPER=1|0 临时覆盖 app.ini 的 auto_super_screen 和 auto_super_screen.<设备 ID>（专用桌面不生效）；
-  YY_UI_SCALE=100|110|125|150 临时设置界面缩放；connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
+  YY_UI_SCALE=100|110|125|150 临时设置界面缩放，桌面未缩放时可用 YY_PANEL_PPI 覆盖屏幕密度（72～600）
+  connect 时 YY_STREAM=2560x1600@120、YY_MBPS=8 设置串流尺寸、帧率和码率上限";
 const TOUCH_MOUSE: u32 = u32::MAX; // SDL_TOUCH_MOUSEID: mouse events synthesized from touch
 /// A touch starting this close to the left or right edge (dp) and moving this far in opens the menu.
 const EDGE: f32 = 24.0;
@@ -338,7 +340,7 @@ struct Screen {
     ui: ui::Ui,
     _context: sdl2::video::GLContext,
     window: sdl2::video::Window,
-    panel: (u32, u32),
+    panel: display::Panel,
     pump: sdl2::EventPump,
     mouse: sdl2::mouse::MouseUtil,
     events: sdl2::EventSubsystem,
@@ -382,9 +384,10 @@ impl Screen {
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
         // Capture the fullscreen desktop once. A window resize must never change stream presets.
-        let panel = window.drawable_size();
+        let drawable = window.drawable_size();
+        let panel = display::detect(&video, &window, drawable);
         // Keep at least 360×240 dp for the pinned controls at the largest UI scale.
-        let (_, unit, _) = ui::metrics(window.size(), panel, 150);
+        let (_, unit, _) = ui::metrics(window.size(), drawable, panel.density_scale, 150);
         window.set_minimum_size((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
             .map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
@@ -431,7 +434,7 @@ impl Screen {
     }
 
     fn native_panel_size(&self) -> (u32, u32) {
-        self.panel
+        self.panel.size
     }
 
     fn fullscreen(&self) -> bool {
@@ -454,7 +457,7 @@ impl Screen {
 
     fn geometry(&mut self, percent: u16) -> ((u32, u32), (u32, u32)) {
         let (size, drawable) = (self.window.size(), self.window.drawable_size());
-        self.ui.resize(size, drawable, percent);
+        self.ui.resize(size, drawable, self.panel.density_scale, percent);
         (size, drawable)
     }
 

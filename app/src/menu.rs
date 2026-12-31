@@ -209,7 +209,7 @@ mod tests {
         for (window, drawable) in [((1308, 818), (2944, 1840)), ((1280, 800), (1280, 800)),
             ((1280, 800), (2880, 1800)), ((540, 360), (1215, 810))] {
             for percent in UI_SCALES {
-                let (_, _, (w, h)) = metrics(window, drawable, percent);
+                let (_, _, (w, h)) = metrics(window, drawable, 1.7, percent);
                 let (body, footer) = drawer_layout(Rect::new(0.0, 0.0, WIDTH.min(w), h));
                 assert!(body.y >= 48.0 && body.h > 48.0);
                 assert!(body.y + body.h + 7.9 <= footer.y && footer.y + footer.h <= h);
