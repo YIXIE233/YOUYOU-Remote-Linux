@@ -16,6 +16,7 @@ use sdl2::keyboard::Scancode;
 use sdl2::mouse::MouseWheelDirection;
 use sdl2::video::{GLProfile, SwapInterval};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::thread;
@@ -28,6 +29,7 @@ const USAGE: &str = "用法：
   youyou play <片段.h264|.hevc> [帧率]   不联网的解码与显示自测（默认 120 帧）
   youyou import-apk <官方电视版 APK> | import-key <signing.key> | download-key
 环境变量：YY_PACE=1|0 临时盖过界面里的画面节奏（流畅|低延迟）；YY_VSYNC=1 低延迟时也开垂直同步；YY_TOUCH=mouse|touch、YY_DESKTOP=1|0 临时盖过界面里的触屏和专用桌面设置；
+  YY_AUTO_SUPER=1|0 临时覆盖 app.ini 的 auto_super_screen 和 auto_super_screen.<设备 ID>（专用桌面不生效）；
   connect 时 YY_STREAM=2560x1600@120、YY_MBPS=60 临时改串流尺寸、帧率和码率上限";
 const TOUCH_MOUSE: u32 = u32::MAX; // SDL_TOUCH_MOUSEID: mouse events synthesized from touch
 /// A touch starting this close to the left or right edge (dp) and moving this far in opens the menu.
@@ -66,7 +68,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 core.command("quality-settings", &stream_settings(&spec, mbps).ok_or(USAGE)?).map_err(text)?;
             }
             let end = stream(&mut Screen::new()?, Some(&core), &device, &mut Prefs::load());
-            disconnect(&core);
+            let notice = disconnect(&core);
+            if !notice.is_empty() {
+                eprintln!("{notice}");
+            }
             match end? {
                 End::Error(e) => Err(e),
                 _ => Ok(()),
@@ -91,13 +96,12 @@ fn app() -> Result<(), String> {
             lobby::Exit::Connect(device) => device,
         };
         let end = stream(&mut screen, core.as_ref(), &device, &mut prefs);
-        if let Some(core) = &core {
-            disconnect(core);
-        }
+        notice = core.as_ref().map(disconnect).unwrap_or_default();
         match end? {
             End::Quit => return Ok(()),
             End::User => {}
-            End::Error(e) => notice = e,
+            End::Error(e) if notice.is_empty() => notice = e,
+            End::Error(e) => notice = format!("{notice}。{e}"),
         }
     }
 }
@@ -149,18 +153,30 @@ fn devices(core: &Core) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Ends the session with the computer. Dropping the core alone does not: the
-/// computer would stay "being controlled" until its heartbeat times out.
-fn disconnect(core: &Core) {
-    let device = core.snapshot()["activeDeviceId"].clone();
-    if device.as_str().is_none_or(str::is_empty) {
-        return;
+fn disconnected(s: &Value) -> bool {
+    s["exiting"] != true && s["stage"] != "reconnecting" && s["stage"] != "connecting"
+        && s["streaming"] != true && s["activeDeviceId"] == ""
+}
+
+/// Dropping the core alone leaves the host under control until its heartbeat times out.
+fn disconnect(core: &Core) -> String {
+    // During reconnect the previous peer is already gone, but retries are still armed.
+    let before = core.snapshot();
+    let device = before["activeDeviceId"].as_str().unwrap_or("");
+    if let Err(e) = core.command("disconnect", &json!({"restoreSound": false, "deviceId": device})) {
+        return format!("断开请求发送失败，{e}");
     }
-    let _ = core.command("disconnect", &json!({"restoreSound": false, "deviceId": device}));
-    // Upstream clears activeDeviceId as the last step of its disconnect.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while core.snapshot()["activeDeviceId"].as_str().is_some_and(|d| !d.is_empty()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_millis(3500);
+    loop {
+        let s = core.snapshot();
+        if disconnected(&s) {
+            return s["exitRecoveryNotice"].as_str().unwrap_or("").to_owned();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return "断开超时，请检查电脑显示".into();
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
     }
 }
 
@@ -175,6 +191,8 @@ fn online(device: &Value) -> bool {
 struct Prefs {
     /// Ask the computer for a dedicated virtual screen (upstream's secondScreen).
     desktop: bool,
+    auto_super_screen: bool,
+    auto_super_by_device: BTreeMap<String, bool>,
     /// One finger drives the mouse instead of multi-touch.
     touch_mouse: bool,
     /// Frame pacer ("流畅", the default): every picture in order, one per refresh.
@@ -186,18 +204,38 @@ impl Prefs {
     fn load() -> Self {
         let path = youyou_account::state_dir().ok().map(|d| d.join("app.ini"));
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        Self::from_ini(path, &text)
+    }
+    fn from_ini(path: Option<PathBuf>, text: &str) -> Self {
         let saved = |key: &str| text.lines().any(|l| l.trim() == format!("{key}=1"));
         let env = |key: &str, on: &str| std::env::var(key).ok().map(|v| v == on);
         Self {
             desktop: env("YY_DESKTOP", "1").unwrap_or_else(|| saved("desktop")),
+            auto_super_screen: saved("auto_super_screen"),
+            auto_super_by_device: text.lines().filter_map(|line| {
+                let (id, value) = line.trim().strip_prefix("auto_super_screen.")?.rsplit_once('=')?;
+                (!id.is_empty() && matches!(value, "0" | "1")).then(|| (id.to_owned(), value == "1"))
+            }).collect(),
             touch_mouse: env("YY_TOUCH", "mouse").unwrap_or_else(|| saved("touch_mouse")),
             pace: env("YY_PACE", "1").unwrap_or_else(|| !text.lines().any(|l| l.trim() == "pace=0")),
             path,
         }
     }
+    fn auto_super_for(&self, device: &str, override_value: Option<&str>) -> bool {
+        !self.desktop && match override_value {
+            Some("1") => true,
+            Some("0") => false,
+            _ => self.auto_super_by_device.get(device).copied().unwrap_or(self.auto_super_screen),
+        }
+    }
     fn save(&self) {
         if let Some(p) = &self.path {
-            let _ = std::fs::write(p, format!("desktop={}\ntouch_mouse={}\npace={}\n", self.desktop as u8, self.touch_mouse as u8, self.pace as u8));
+            let mut text = format!("desktop={}\ntouch_mouse={}\npace={}\nauto_super_screen={}\n",
+                self.desktop as u8, self.touch_mouse as u8, self.pace as u8, self.auto_super_screen as u8);
+            for (device, enabled) in &self.auto_super_by_device {
+                text.push_str(&format!("auto_super_screen.{device}={}\n", *enabled as u8));
+            }
+            let _ = std::fs::write(p, text);
         }
     }
 }
@@ -415,7 +453,8 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
     };
     while Frame::acquire().is_some() {} // a picture the last stream left untaken
     if let Some(core) = core {
-        core.command("connect", &json!({"deviceId": device["device_id"], "secondScreen": prefs.desktop}))
+        let auto_super = prefs.auto_super_for(device["device_id"].as_str().unwrap_or(""), std::env::var("YY_AUTO_SUPER").ok().as_deref());
+        core.command("connect", &json!({"deviceId": device["device_id"], "secondScreen": prefs.desktop, "autoSuperScreen": auto_super}))
             .map_err(|e| e.to_string())?;
     }
     let alias = device["alias"].as_str().unwrap_or("电脑").to_string();
@@ -721,6 +760,36 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_device_does_not_always_mean_disconnected() {
+        let mut s = json!({"activeDeviceId": "", "stage": "reconnecting"});
+        assert!(!disconnected(&s));
+        s["stage"] = json!("connecting");
+        assert!(!disconnected(&s));
+        s["stage"] = json!("idle");
+        assert!(disconnected(&s));
+        for (key, value) in [("exiting", json!(true)), ("streaming", json!(true)), ("activeDeviceId", json!("pc"))] {
+            let mut busy = s.clone();
+            busy[key] = value;
+            assert!(!disconnected(&busy));
+        }
+        assert!(!disconnected(&Value::Null));
+    }
+    #[test]
+    fn auto_super_is_opt_in_and_device_specific() {
+        let mut prefs = Prefs::from_ini(None, "pace=1\nauto_super_screen.pc=1\n");
+        prefs.desktop = false;
+        assert!(!prefs.auto_super_for("other", None));
+        assert!(prefs.auto_super_for("pc", None));
+        assert!(!prefs.auto_super_for("pc", Some("0")));
+        assert!(prefs.auto_super_for("other", Some("1")));
+        prefs.desktop = true;
+        assert!(!prefs.auto_super_for("pc", Some("1")));
+        let mut prefs = Prefs::from_ini(None, "auto_super_screen=1\nauto_super_screen.pc=0\n");
+        prefs.desktop = false;
+        assert!(!prefs.auto_super_for("pc", None));
+        assert!(prefs.auto_super_for("other", None));
+    }
     #[test]
     fn parses_stream_settings() {
         let s = stream_settings("2560x1600@120", 60).unwrap();

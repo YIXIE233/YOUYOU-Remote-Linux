@@ -115,6 +115,7 @@ extern "C" char *yy_snapshot(void) {
             {"loginMode", s.loginMode}, {"smsRetryAt", s.smsRetryAt},
             {"authenticated", s.authenticated}, {"streaming", s.streaming}, {"devices", s.devices},
             {"activeDeviceId", s.activeDeviceId},
+            {"exiting", s.exiting}, {"exitRecoveryNotice", s.exitRecoveryNotice},
             {"controlChannelReady", s.controlChannelReady}, {"textChannelReady", s.textChannelReady},
             {"width", s.width}, {"height", s.height}, {"fps", s.fps}, {"quality", s.quality},
             {"maxBitrateMbps", s.maxBitrateMbps}, {"vsync", s.vsync}, {"hevc", s.hevc},

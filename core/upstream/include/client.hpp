@@ -5,6 +5,7 @@
 #include "quality_confirmation.hpp"
 #include "quality_rpc.hpp"
 #include "stream_stats.hpp"
+#include "super_screen_state.hpp"
 #include "transport.hpp"
 #include "video_assembler.hpp"
 #include "strict_video_receiver.hpp"
@@ -38,6 +39,8 @@ struct Snapshot {
     int textResult=0; // 0=idle, 1=pending, 2=paste submitted, 3=failed/cancelled.
     std::string textNotice;
     std::string activeDeviceId; // Session identity only; never a login credential.
+    bool exiting=false;
+    std::string exitRecoveryNotice;
     bool textChannelReady=false;
     bool controlChannelReady=false;
     std::string stage = "idle", detail = "按 A 扫码登录，或按 X 使用短信验证码", qrUrl, nickname;
@@ -167,8 +170,12 @@ class Client {
     void saveIceDiagnostics();
     struct PendingPrivacy {uint64_t id;int64_t deadline;PrivacyMode mode;};
     std::optional<PendingPrivacy> pendingPrivacy_;
-    struct PendingScreen {uint64_t id;int64_t deadline;int target;bool quitting=false;};
     std::optional<PendingScreen> pendingScreen_;
+    AutoSuperScreen autoSuperScreen_;
+    std::optional<SuperScreenExit> exitingSuperScreen_;
+    void beginExit(SuperScreenExit::PostAction action,const Json &data);
+    void finishExit(ExitResult result);
+    void maybeEnterSuperScreen();
     // A screen picked from the drawer streams at its own size: GameViewer answers a scale request
     // on a physical monitor by putting its super screen back, and right after the super screen
     // returns the decoder still reports the last monitor's size, so a request then got us 1920x1080 (2026-11-02).
@@ -179,7 +186,7 @@ class Client {
     int64_t screenCheckAt_=0; // when to check that the newly picked screen sends frames
     void publishScreens();
     void finishScreen(const std::string &notice);
-    bool sendScreenRpc(int target,bool quit);
+    bool sendScreenRpc(int target,ScreenAction action);
     void requestStreamSize(int screen);
     bool rtxEnabled_ = false;
     bool sdpDumpDone_ = false;
