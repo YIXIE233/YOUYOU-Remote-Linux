@@ -333,6 +333,13 @@ fn window_label(fullscreen: bool) -> &'static str {
     if fullscreen { "切换窗口" } else { "切换全屏" }
 }
 
+fn display_event(e: &Event) -> bool {
+    matches!(e, Event::Window {
+        win_event: WindowEvent::DisplayChanged(..) | WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed,
+        ..
+    })
+}
+
 /// The window shared by the pages and the stream.
 struct Screen {
     // GL objects first: they are dropped before the context they live in.
@@ -341,6 +348,8 @@ struct Screen {
     _context: sdl2::video::GLContext,
     window: sdl2::video::Window,
     panel: display::Panel,
+    display_index: Option<i32>,
+    compositor_scale: f32,
     pump: sdl2::EventPump,
     mouse: sdl2::mouse::MouseUtil,
     events: sdl2::EventSubsystem,
@@ -384,12 +393,12 @@ impl Screen {
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
         // Capture the fullscreen desktop once. A window resize must never change stream presets.
-        let drawable = window.drawable_size();
-        let panel = display::detect(&video, &window, drawable);
-        // Keep at least 360×240 dp for the pinned controls at the largest UI scale.
-        let (_, unit, _) = ui::metrics(window.size(), drawable, panel.density_scale, 150);
-        window.set_minimum_size((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
-            .map_err(|e| e.to_string())?;
+        let (size, drawable) = (window.size(), window.drawable_size());
+        let display_index = window.display_index().ok();
+        let compositor_scale = ui::compositor_scale(size, drawable);
+        let panel = display::detect(&video, display_index, drawable);
+        let (w, h) = display::minimum_size(size, drawable, panel.density_scale);
+        window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
         // but at 120 fps on 120 Hz swap interval 1 holds each picture one more refresh
         // (tools/results/20261102-pacing.txt). stream() sets it per session.
@@ -421,6 +430,8 @@ impl Screen {
             _context: context,
             window,
             panel,
+            display_index,
+            compositor_scale,
             pump: sdl.event_pump()?,
             mouse: sdl.mouse(),
             events,
@@ -435,6 +446,29 @@ impl Screen {
 
     fn native_panel_size(&self) -> (u32, u32) {
         self.panel.size
+    }
+
+    fn refresh_display_metrics(&mut self) -> Result<(), String> {
+        let (size, drawable) = (self.window.size(), self.window.drawable_size());
+        if size.0 == 0 || drawable.0 == 0 {
+            return Ok(());
+        }
+        let index = self.window.display_index().ok();
+        // Fractional scaling may round the drawable by a pixel during a resize.
+        if index == self.display_index
+            && (self.compositor_scale * size.0 as f32 - drawable.0 as f32).abs() <= 1.0
+            && display::minimum_size(size, drawable, self.panel.density_scale) == self.window.minimum_size()
+        {
+            return Ok(());
+        }
+        let scale = ui::compositor_scale(size, drawable);
+        let density = display::window_density(&self.video, index, scale);
+        let (w, h) = display::minimum_size(size, drawable, density);
+        self.window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
+        self.panel.density_scale = density;
+        self.display_index = index;
+        self.compositor_scale = scale;
+        Ok(())
     }
 
     fn fullscreen(&self) -> bool {
@@ -671,9 +705,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     screen.ui.cancel_pointer();
                     continue;
                 }
-                e if fullscreen_key(e) || matches!(e, Event::Window {
-                    win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, ..
-                }) => {
+                e if fullscreen_key(e) || display_event(e) => {
                     if fullscreen_key(e) {
                         if matches!(e, Event::KeyDown { repeat: true, .. }) {
                             continue;
@@ -683,6 +715,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                         clipboard.switching_window();
                         screen.switch_window();
                     }
+                    screen.refresh_display_metrics()?;
                     (size, drawable) = screen.geometry(prefs.scale());
                     view = video::fit(picture, drawable);
                     pointer = None;

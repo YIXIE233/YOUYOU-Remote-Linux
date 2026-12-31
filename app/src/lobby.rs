@@ -88,7 +88,8 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
                     }
                     continue;
                 }
-                Event::Window { win_event: WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
+                e if crate::display_event(e) => {
+                    screen.refresh_display_metrics()?;
                     drawable = screen.geometry(prefs.scale()).1;
                     screen.ui.dirty = true;
                 }

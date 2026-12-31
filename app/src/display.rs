@@ -1,8 +1,9 @@
-//! Probe the fullscreen output once. Only stream presets use the corrected mode.
-use sdl2::{video::Window, VideoSubsystem};
+//! Capture the fullscreen mode once for presets. UI density follows the window.
+use sdl2::VideoSubsystem;
 use std::{fs, path::Path};
 
 type Size = (u32, u32);
+const VALID_PPI: std::ops::RangeInclusive<f32> = 72.0..=600.0;
 
 pub struct Panel {
     pub size: Size,
@@ -55,18 +56,23 @@ fn drm_panel(root: &Path, drawable: Size) -> Option<(Size, Option<f32>)> {
     Some((*size, ppi))
 }
 
-fn edid_ppi(bytes: &[u8], (w, h): Size) -> Option<f32> {
+fn edid_ppi(bytes: &[u8], size: Size) -> Option<f32> {
     let block = bytes.get(..128)?;
     if block[..8] != [0, 255, 255, 255, 255, 255, 255, 0] || block.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
         return None;
     }
     // First detailed timing has 12-bit millimetres. Base dimensions are in cm.
-    let mut x = u32::from(block[66]) | (u32::from(block[68] >> 4) << 8);
-    let mut y = u32::from(block[67]) | (u32::from(block[68] & 15) << 8);
-    if block[54..56] == [0, 0] || x == 0 || y == 0 {
-        x = u32::from(block[21]) * 10;
-        y = u32::from(block[22]) * 10;
+    if block[54..56] != [0, 0] {
+        let x = u32::from(block[66]) | (u32::from(block[68] >> 4) << 8);
+        let y = u32::from(block[67]) | (u32::from(block[68] & 15) << 8);
+        if let Some(ppi) = physical_ppi(size, x, y) {
+            return Some(ppi);
+        }
     }
+    physical_ppi(size, u32::from(block[21]) * 10, u32::from(block[22]) * 10)
+}
+
+fn physical_ppi((w, h): Size, x: u32, y: u32) -> Option<f32> {
     if x == 0 || y == 0 {
         return None;
     }
@@ -75,7 +81,8 @@ fn edid_ppi(bytes: &[u8], (w, h): Size) -> Option<f32> {
     if (horizontal / vertical - 1.0).abs() > 0.1 {
         return None;
     }
-    Some(25.4 * (w as f32).hypot(h as f32) / (x as f32).hypot(y as f32))
+    let ppi = 25.4 * (w as f32).hypot(h as f32) / (x as f32).hypot(y as f32);
+    VALID_PPI.contains(&ppi).then_some(ppi)
 }
 
 fn sdl_size(drawable: Size, modes: impl Iterator<Item = Size>) -> Size {
@@ -89,12 +96,11 @@ fn density_scale(manual: Option<&str>, edid: Option<f32>, sdl: Option<f32>) -> f
     [manual.and_then(|s| s.trim().parse().ok()), edid, sdl]
         .into_iter()
         .flatten()
-        .find(|ppi| (72.0..=600.0).contains(ppi))
+        .find(|ppi| VALID_PPI.contains(ppi))
         .map_or(1.0, |ppi| (ppi / 160.0).clamp(1.0, 3.0))
 }
 
-pub fn detect(video: &VideoSubsystem, window: &Window, drawable: Size) -> Panel {
-    let index = window.display_index().ok();
+pub fn detect(video: &VideoSubsystem, index: Option<i32>, drawable: Size) -> Panel {
     let (size, edid) = drm_panel(Path::new("/sys/class/drm"), drawable).unwrap_or_else(|| {
         // Wayland may list a physical mode separately from the logical desktop.
         let modes = index
@@ -107,9 +113,27 @@ pub fn detect(video: &VideoSubsystem, window: &Window, drawable: Size) -> Panel 
             .filter_map(|m| Some((m.w.try_into().ok()?, m.h.try_into().ok()?)));
         (sdl_size(drawable, modes), None)
     });
+    Panel { size, density_scale: display_density(video, index, edid) }
+}
+
+fn display_density(video: &VideoSubsystem, index: Option<i32>, edid: Option<f32>) -> f32 {
     let dpi = index.and_then(|i| video.display_dpi(i).ok()).map(|d| d.0);
-    let density_scale = density_scale(std::env::var("YY_PANEL_PPI").ok().as_deref(), edid, dpi);
-    Panel { size, density_scale }
+    density_scale(std::env::var("YY_PANEL_PPI").ok().as_deref(), edid, dpi)
+}
+
+pub fn window_density(video: &VideoSubsystem, index: Option<i32>, compositor: f32) -> f32 {
+    // Match EDID against the whole output, never a resized window's drawable.
+    let edid = index.and_then(|i| video.display_bounds(i).ok()).and_then(|bounds| {
+        let pixels = |n: u32| (n as f32 * compositor).round() as u32;
+        drm_panel(Path::new("/sys/class/drm"), (pixels(bounds.width()), pixels(bounds.height())))?.1
+    });
+    display_density(video, index, edid)
+}
+
+pub fn minimum_size(window: Size, drawable: Size, density: f32) -> Size {
+    // Keep the pinned controls visible at the largest UI scale.
+    let (_, unit, _) = crate::ui::metrics(window, drawable, density, 150);
+    ((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
 }
 
 #[cfg(test)]
@@ -180,6 +204,30 @@ mod tests {
         checksum(&mut block);
         assert!((edid_ppi(&block, size).unwrap() - 304.8).abs() < 0.01);
         assert_eq!(edid_ppi(&block[..100], size), None);
+    }
+
+    #[test]
+    fn edid_falls_back_to_cm_for_aspect_only_detailed_mm() {
+        let mut block = edid_cm(32, 18);
+        block[54] = 1;
+        block[66..68].copy_from_slice(&[16, 9]);
+        checksum(&mut block);
+        assert!((edid_ppi(&block, (3840, 2160)).unwrap() - 304.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn minimum_size_follows_monitor_density_and_compositor_at_150_percent() {
+        let window = (1280, 800);
+        let tablet = density_scale(None, Some(320.0), None);
+        let external = density_scale(None, None, Some(96.0));
+        let before = minimum_size(window, (2560, 1600), tablet);
+        let after = minimum_size(window, window, external);
+        assert_eq!(before, (540, 360));
+        assert_eq!(after, (540, 360));
+        let (_, _, (w, h)) = crate::ui::metrics(after, after, external, 150);
+        assert!(w >= 360.0 && h >= 240.0);
+        // A scale-only change to 1x on the tablet needs a larger minimum.
+        assert_eq!(minimum_size(window, window, tablet), (1080, 720));
     }
 
     #[test]

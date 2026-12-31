@@ -41,8 +41,12 @@ pub const WHITE: Rgba = rgb(0xFFFFFF);
 pub const RADIUS: f32 = 6.0;
 pub const UI_SCALES: [u16; 4] = [100, 110, 125, 150];
 
+pub(crate) fn compositor_scale(window: (u32, u32), drawable: (u32, u32)) -> f32 {
+    drawable.0 as f32 / window.0.max(1) as f32
+}
+
 pub(crate) fn metrics(window: (u32, u32), drawable: (u32, u32), density_scale: f32, percent: u16) -> (f32, f32, (f32, f32)) {
-    let compositor = drawable.0 as f32 / window.0.max(1) as f32;
+    let compositor = compositor_scale(window, drawable);
     // Honour an explicit desktop scale, even if physical DPI suggests a larger UI.
     let base = if compositor > 1.05 { compositor } else { density_scale.max(compositor) };
     let scale = base * (percent as f32 / 100.0);
