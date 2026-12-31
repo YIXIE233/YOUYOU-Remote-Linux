@@ -83,11 +83,13 @@ pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, touch_
     }
     y += used + 32.0;
 
-    // Only the dedicated desktop: on a physical screen this would rescale the PC's own monitor.
+    // Allow Windows display scale on any screen whose host ScreenSources advertises options
+    // (dedicated virtual display, SnugWin virtual display, or physical monitor).
     let d = &s["desktopScale"];
     let options: Vec<u64> = d["options"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_u64).collect());
-    if d["virtual"] == true && !options.is_empty() {
-        ui.text("桌面缩放", x, y + 10.0, 17.0, true, INK, 0.0);
+    if !options.is_empty() {
+        let title = if d["virtual"] == true { "专用桌面缩放" } else { "屏幕缩放 (Windows DPI)" };
+        ui.text(title, x, y + 10.0, 17.0, true, INK, 0.0);
         y += 32.0;
         let labels: Vec<String> = options.iter().map(|v| format!("{v}%")).collect();
         let want = d["requested"].as_u64().filter(|&v| v > 0).or(d["current"].as_u64());

@@ -442,18 +442,21 @@ struct Media::Impl {
         if (xioctl(fd, VIDIOC_G_FMT, &f)) return fail("G_FMT capture");
         codedWidth = f.fmt.pix_mp.width;
         codedHeight = f.fmt.pix_mp.height;
-        // The decoder spec's visible rectangle is the CAPTURE crop. Read it before
-        // S_FMT, which resets it to the coded size on iris; drivers differ on
-        // whether they take the single- or multi-planar type here.
+        // The V4L2 stateful decoder spec reports the visible rectangle via CAPTURE COMPOSE
+        // (used strictly by mt6897-vdec), while some drivers (Qualcomm iris) use CROP.
+        // Read it before S_FMT, which resets it to the coded size on iris.
         v4l2_rect visible{};
-        for (const uint32_t selType : {uint32_t(V4L2_BUF_TYPE_VIDEO_CAPTURE), CAP}) {
-            v4l2_selection sel{};
-            sel.type = selType;
-            sel.target = V4L2_SEL_TGT_CROP;
-            if (!xioctl(fd, VIDIOC_G_SELECTION, &sel) && sel.r.width && sel.r.height) {
-                visible = sel.r; // shortcut: assumes the crop starts at 0,0, as every stream so far does
-                break;
+        for (const uint32_t target : {uint32_t(V4L2_SEL_TGT_COMPOSE), uint32_t(V4L2_SEL_TGT_CROP)}) {
+            for (const uint32_t selType : {uint32_t(V4L2_BUF_TYPE_VIDEO_CAPTURE), CAP}) {
+                v4l2_selection sel{};
+                sel.type = selType;
+                sel.target = target;
+                if (!xioctl(fd, VIDIOC_G_SELECTION, &sel) && sel.r.width && sel.r.height) {
+                    visible = sel.r; // shortcut: assumes the crop starts at 0,0, as every stream so far does
+                    break;
+                }
             }
+            if (visible.width && visible.height) break;
         }
         f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; // linear: EGL imports it without a modifier
         if (xioctl(fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12)

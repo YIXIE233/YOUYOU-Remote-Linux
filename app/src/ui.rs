@@ -39,9 +39,8 @@ pub const BLACK: Rgba = rgb(0x000000);
 pub const WHITE: Rgba = rgb(0xFFFFFF);
 /// Corner radius of buttons, fields and cards: small on purpose.
 pub const RADIUS: f32 = 6.0;
-/// The Y700 panel: 3040x1904 on 8.8 inches. The compositor reports it as 168x268 mm
-/// (a 12.4 inch screen), so the density cannot be read at run time.
-const PANEL_PPI: f32 = 408.0;
+/// Lenovo Xiaoxin Pad Pro 12.7 2025 (TB375FC): 2944x1840 on 12.7 inches (~273 PPI).
+const PANEL_PPI: f32 = 273.0;
 
 const SVG: &[(&str, &[u8])] = &[
     ("account", include_bytes!("../../assets/icons/account.svg")),

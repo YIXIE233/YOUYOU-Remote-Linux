@@ -243,6 +243,7 @@ impl Screen {
             .window("YOUYOU 远程", 1280, 800)
             .opengl()
             .allow_highdpi()
+            .resizable()
             .fullscreen_desktop()
             .build()
             .map_err(|e| e.to_string())?;
@@ -479,8 +480,27 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     release(core, &mut input);
                     continue;
                 }
-                // XF86Back: the Y700's side-swipe gesture (KWin takes the outermost strip before we see it).
+                // Ctrl+Alt+Return toggles fullscreen/windowed (matches uuremote-viewer).
+                Event::KeyDown { scancode: Some(Scancode::Return), keymod, repeat: false, .. }
+                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD)
+                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD) =>
+                {
+                    let next = match screen.window.fullscreen_state() {
+                        sdl2::video::FullscreenType::Off => sdl2::video::FullscreenType::Desktop,
+                        _ => sdl2::video::FullscreenType::Off,
+                    };
+                    let _ = screen.window.set_fullscreen(next);
+                    redraw = true;
+                    continue;
+                }
+                // F8, XF86Back, or Ctrl+Alt+M opens the side drawer.
                 Event::KeyDown { scancode: Some(Scancode::F8 | Scancode::AcBack), repeat: false, .. } => true,
+                Event::KeyDown { scancode: Some(Scancode::M), keymod, repeat: false, .. }
+                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD)
+                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD) =>
+                {
+                    true
+                }
                 Event::ControllerButtonDown { button, .. } | Event::ControllerButtonUp { button, .. }
                     if matches!(button, Button::Back | Button::Start) =>
                 {

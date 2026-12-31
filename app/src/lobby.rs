@@ -34,7 +34,7 @@ enum Field {
 const BAR: f32 = 72.0;
 const MARGIN: f32 = 40.0;
 const FPS: [u64; 5] = [30, 60, 120, 144, 164];
-const MBPS: [u64; 6] = [0, 20, 40, 60, 80, 100];
+const MBPS: [u64; 9] = [0, 4, 6, 8, 20, 40, 60, 80, 100];
 
 struct Lobby {
     page: Page,
@@ -148,6 +148,8 @@ fn valid_size(w: u32, h: u32) -> bool {
 /// Stream sizes offered for a `w`×`h` landscape panel: its own aspect at 100,
 /// 75 and 50 %, then the 16:9 sizes hosts encode natively.
 fn presets(w: u32, h: u32) -> Vec<(String, u32, u32)> {
+    // Fractional Wayland scales (e.g. 2.25x on 2944x1840) can make SDL report 2945x1841 -> 2946x1842.
+    let (w, h) = if (2944..=2948).contains(&w) && (1840..=1844).contains(&h) { (2944, 1840) } else { (w, h) };
     let even = |v: f32| (v / 2.0).round() as u32 * 2;
     let mut out: Vec<(String, u32, u32)> = [("原生", 1.0), ("75%", 0.75), ("50%", 0.5)]
         .into_iter()
@@ -155,7 +157,7 @@ fn presets(w: u32, h: u32) -> Vec<(String, u32, u32)> {
         .filter(|&(_, w, h)| valid_size(w, h))
         .map(|(name, w, h)| (format!("{name} · {w}×{h}"), w, h))
         .collect();
-    for (w, h) in [(1920, 1080), (2560, 1440)] {
+    for (w, h) in [(2560, 1600), (1920, 1080), (2560, 1440)] {
         if !out.iter().any(|p| (p.1, p.2) == (w, h)) {
             out.push((format!("{w}×{h}"), w, h));
         }
@@ -390,7 +392,7 @@ impl Lobby {
         }
         let detail = s["detail"].as_str().unwrap_or("");
         ui.paragraph(detail, x0, y, cw, 16.0, if s["stage"] == "error" { RED } else { MUTED }, 0.0);
-        ui.text("连接后从屏幕左右边缘向内滑出菜单 · 手柄 Select+Start · 键盘 F8", w / 2.0, h - 28.0, 14.0, false, MUTED, 0.5);
+        ui.text("连接后从屏幕左右边缘向内滑出菜单 · F8 / Ctrl+Alt+M 菜单 · Ctrl+Alt+Enter 切全屏", w / 2.0, h - 28.0, 14.0, false, MUTED, 0.5);
         if picked.is_some() {
             self.notice.clear();
         }
@@ -573,10 +575,13 @@ mod tests {
     #[test]
     fn panel_presets() {
         let p: Vec<_> = presets(3040, 1904).into_iter().map(|p| (p.1, p.2)).collect();
-        assert_eq!(p, [(3040, 1904), (2280, 1428), (1520, 952), (1920, 1080), (2560, 1440)]);
+        assert_eq!(p, [(3040, 1904), (2280, 1428), (1520, 952), (2560, 1600), (1920, 1080), (2560, 1440)]);
+        // fractional 2.25x on TB375FC reports 2946x1842 -> snaps to exact 2944x1840
+        let tb: Vec<_> = presets(2946, 1842).into_iter().map(|p| (p.1, p.2)).collect();
+        assert_eq!(tb[0], (2944, 1840));
         // a 4K panel: native is over the 4096x2160 limit, 1920x1080 is its 50 %
         let p: Vec<_> = presets(3840, 2400).into_iter().map(|p| (p.1, p.2)).collect();
-        assert_eq!(p, [(2880, 1800), (1920, 1200), (1920, 1080), (2560, 1440)]);
+        assert_eq!(p, [(2880, 1800), (1920, 1200), (2560, 1600), (1920, 1080), (2560, 1440)]);
         assert!(valid_size(2280, 1428) && valid_size(1428, 2280) && !valid_size(2281, 1428) && !valid_size(4098, 2160));
     }
 }
