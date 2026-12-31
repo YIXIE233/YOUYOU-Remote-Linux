@@ -1,6 +1,6 @@
 #pragma once
 #include "protocol.hpp"
-#include <optional>
+#include <set>
 
 namespace uu {
 // Only the latest list describes the current display. The drawer also remembers
@@ -31,9 +31,26 @@ struct PendingScreen {
     }
 };
 
-inline bool needsSuperScreenQuit(int type,const std::optional<PendingScreen> &pending) {
-    return type==2 || (pending && pending->action==ScreenAction::EnterSuper);
-}
+// UI timeouts do not cancel RPCs. A rejected retry cannot rule out an earlier enter.
+struct SuperScreenState {
+    std::set<uint64_t> possibleEnters;
+    uint64_t quitId=0;
+
+    void sent(uint64_t id,ScreenAction action) {
+        if(action==ScreenAction::EnterSuper){possibleEnters.insert(id);quitId=0;}
+        if(action==ScreenAction::QuitSuper)quitId=id;
+    }
+    void rejected(uint64_t id) {
+        possibleEnters.erase(id);
+        if(id==quitId)quitId=0;
+    }
+    void screens(int type) {
+        if(quitId && type>=0 && type!=2){possibleEnters.clear();quitId=0;}
+    }
+    bool needsSuperScreenQuit(int type) const {
+        return type==2 || !possibleEnters.empty();
+    }
+};
 
 struct AutoSuperScreen {
     bool enabled=false, attempted=false, userExited=false;
@@ -66,6 +83,7 @@ struct SuperScreenExit {
     PostAction postAction;
     bool restoreSound;
     std::string restoreSoundDeviceId;
+    bool observedSuper;
     bool acknowledged=false;
 
     void repeat(PostAction action) {
@@ -77,8 +95,11 @@ struct SuperScreenExit {
         acknowledged=true;
         return ExitResult::Waiting;
     }
-    ExitResult screens(uint64_t gen,int type) const {
-        return gen==generation && type>=0 && type!=2 ? ExitResult::Confirmed : ExitResult::Waiting;
+    ExitResult screens(uint64_t gen,int type) {
+        if(gen!=generation || type<0)return ExitResult::Waiting;
+        if(type==2){observedSuper=true;return ExitResult::Waiting;}
+        // A physical list may have been in flight before an unconfirmed enter.
+        return observedSuper || acknowledged ? ExitResult::Confirmed : ExitResult::Waiting;
     }
     ExitResult tick(int64_t now) const {
         if(now<deadline)return ExitResult::Waiting;

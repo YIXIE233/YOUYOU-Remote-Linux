@@ -165,14 +165,17 @@ impl DesktopMouse {
     }
 }
 
+pub(crate) fn key_event(key: i32, pressed: bool) -> Value {
+    json!({"action":if pressed {"kbd_press"} else {"kbd_release"}, "key":key})
+}
+
 impl InputState {
-    pub fn key(&mut self, key: i32, pressed: bool) -> Option<Value> {
-        let changed = if pressed {
+    pub fn key(&mut self, key: i32, pressed: bool) -> bool {
+        if pressed {
             self.keys.insert(key)
         } else {
             self.keys.remove(&key)
-        };
-        changed.then(|| json!({"action":if pressed {"kbd_press"} else {"kbd_release"}, "key":key}))
+        }
     }
     pub fn mouse(&mut self, button: u8, pressed: bool) -> Option<Value> {
         let changed = if pressed {
@@ -240,7 +243,7 @@ impl InputState {
     pub fn release(&mut self) -> Vec<Value> {
         let mut events = self.release_touches();
         for key in std::mem::take(&mut self.keys) {
-            events.push(json!({"action":"kbd_release","key":key}));
+            events.push(key_event(key, false));
         }
         for button in std::mem::take(&mut self.buttons) {
             events.push(json!({"action":"mouse_release","button":button}));
@@ -311,8 +314,8 @@ mod tests {
     #[test]
     fn held_inputs_release_once() {
         let mut s = InputState::default();
-        s.key(87, true);
-        assert!(s.key(87, true).is_none());
+        assert!(s.key(87, true));
+        assert!(!s.key(87, true));
         s.mouse(1, true);
         assert_eq!(s.release().len(), 2);
         assert!(s.release().is_empty());

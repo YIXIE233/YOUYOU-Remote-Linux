@@ -42,6 +42,8 @@ struct Snapshot {
     bool exiting=false;
     std::string exitRecoveryNotice;
     bool textChannelReady=false;
+    uint64_t clipboardSyncSeq=0;
+    int clipboardSyncStatus=0; // 0=idle, 1=pending, 2=accepted, 3=failed.
     bool controlChannelReady=false;
     std::string stage = "idle", detail = "按 A 扫码登录，或按 X 使用短信验证码", qrUrl, nickname;
     Json devices = Json::array();
@@ -120,7 +122,8 @@ class Client {
     std::deque<Json> clipboardQueue_; // protected by stateMutex_, never in Snapshot
     struct ClipboardAck { Bytes header; std::string channel; int64_t deadline; };
     std::map<uint64_t,ClipboardAck> clipboardAcks_;
-    std::map<uint64_t,int64_t> clipboardSync_;
+    std::optional<PendingText> clipboardSync_;
+    void finishClipboardSync(bool ok);
     int64_t nextEcho_=0;
     unsigned echoAttempts_=0;
     bool sendClipboard(const std::string &channel,const Bytes &bytes);
@@ -185,6 +188,7 @@ class Client {
     struct PendingPrivacy {uint64_t id;int64_t deadline;PrivacyMode mode;};
     std::optional<PendingPrivacy> pendingPrivacy_;
     std::optional<PendingScreen> pendingScreen_;
+    SuperScreenState superScreenState_;
     AutoSuperScreen autoSuperScreen_;
     std::optional<SuperScreenExit> exitingSuperScreen_;
     void beginExit(SuperScreenExit::PostAction action,const Json &data);

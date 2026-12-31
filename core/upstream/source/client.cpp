@@ -560,6 +560,8 @@ Json Client::takeClipboard() {
     if(!state_.streamGeneration || clipboardQueue_.empty())return nullptr;
     auto entry=std::move(clipboardQueue_.front());
     clipboardQueue_.pop_front();
+    entry["ttlMs"]=std::max<int64_t>(0,entry.at("deadline").get<int64_t>()-monotonicMs());
+    entry.erase("deadline");
     return entry;
 }
 bool Client::sendClipboard(const std::string &channel,const Bytes &bytes) {
@@ -600,15 +602,21 @@ void Client::receiveClipboard(const ClipboardPacket &packet,const std::string &c
             evicted=clipboardQueue_.front().at("ackId").get<uint64_t>();
             clipboardQueue_.pop_front();
         }
-        clipboardQueue_.push_back({{"text",std::move(*result.text)},{"ackId",ticket},{"source",plain?"plain":"rich"}});
+        clipboardQueue_.push_back({{"text",std::move(*result.text)},{"ackId",ticket},
+                                   {"source",plain?"plain":"rich"},{"deadline",now+30000}});
     }
     if(evicted)finishClipboard(evicted,false);
+}
+void Client::finishClipboardSync(bool ok) {
+    clipboardSync_.reset();
+    std::lock_guard lock(stateMutex_);
+    state_.clipboardSyncStatus=ok?2:3;
 }
 void Client::tickClipboard(int64_t now) {
     clipboardReceiver_.expire(now);
     while(!clipboardAcks_.empty() && clipboardAcks_.begin()->second.deadline<=now)
         finishClipboard(clipboardAcks_.begin()->first,false);
-    while(!clipboardSync_.empty() && clipboardSync_.begin()->second<=now)clipboardSync_.erase(clipboardSync_.begin());
+    if(clipboardSync_ && now>=clipboardSync_->deadline)finishClipboardSync(false);
     if(nextEcho_ && now>=nextEcho_){
         sendClipboard(systemActionChannel,clipboardEchoRequest(nextQualityRpc_++));
         nextEcho_=++echoAttempts_<3?now+1000:0;
@@ -838,6 +846,7 @@ bool Client::sendScreenRpc(int target,ScreenAction action) {
             selectScreenRpc(id,target,streamFps_,streamQuality_,hevc_,streamWidth_,streamHeight_,streamQuality_==6?maxBitrateMbps_:0);
         channel->second->send(reinterpret_cast<const std::byte*>(bytes.data()),bytes.size());
         pendingScreen_=PendingScreen{id,monotonicMs()+8000,target,action};++nextQualityRpc_;
+        superScreenState_.sent(id,action);
         pickedScreen_=true;pendingVideoScale_.reset();
     }catch(const std::exception &){return false;}
     diagnostic(((quit?"quit-super-screen-for-":enter?"enter-super-screen-":"select-screen-request-")+
@@ -869,9 +878,10 @@ void Client::beginExit(SuperScreenExit::PostAction action,const Json &data) {
     release();
     const bool sound=data.contains("restoreSound") && data.at("restoreSound")==true &&
         data.contains("deviceId") && data.at("deviceId").is_string();
+    const int type=screenType(sourceScreens_,activeScreenId_);
     exitingSuperScreen_=SuperScreenExit{0,generation_,monotonicMs()+1500,action,sound,
-        sound?data.at("deviceId").get<std::string>():std::string{}};
-    if(!needsSuperScreenQuit(screenType(sourceScreens_,activeScreenId_),pendingScreen_)){
+        sound?data.at("deviceId").get<std::string>():std::string{},type==2};
+    if(!superScreenState_.needsSuperScreenQuit(type)){
         finishExit(ExitResult::NoSuperScreen);return;
     }
     const auto channel=channels_.find("TEXT_DATA_CHANNEL");
@@ -958,6 +968,7 @@ void Client::handle(const Event &event) {
         }
         sourceScreens_=data.at("screens");
         const int type=screenType(sourceScreens_,screen);
+        superScreenState_.screens(type);
         {
             std::lock_guard lock(stateMutex_);
             if(type>=0)state_.exitRecoveryNotice.clear();
@@ -1184,6 +1195,8 @@ void Client::handle(const Event &event) {
             diagnostic((rpcMode+"-rpc-"+(sent?"sent-":"queued-")+std::to_string(id)).c_str());
         }catch(...){fallbackQuality("设置发送失败，正在重连应用…");}
     } else if(e=="quality-rpc-ack") {
+        if(data.value("errors",0u) || data.value("code",0))
+            superScreenState_.rejected(data.at("id").get<uint64_t>());
         if(pendingVideoScale_ &&data.at("id").get<uint64_t>()==pendingVideoScale_->id){
             if(pendingVideoScale_->acknowledged)return;
             if(data.value("errors",0u) || data.value("other",0u)){
@@ -1502,17 +1515,23 @@ void Client::handle(const Event &event) {
         else nextEcho_=0;
     } else if(e=="clipboard-set" && clipProbe_.enabled) {
         if(!snapshot().streaming || !data.contains("text") || !data["text"].is_string() ||
-           (data.contains("generation") && data["generation"]!=generation_))return;
+           (data.contains("generation") && data["generation"]!=generation_) ||
+           (data.contains("syncSeq") && !data["syncSeq"].is_number_unsigned()))return;
+        // Only the latest local value can be confirmed. RPC IDs never overlap text-input.
+        const auto id=nextQualityRpc_++;
+        clipboardSync_=PendingText{id,monotonicMs()+5000};
+        {
+            std::lock_guard lock(stateMutex_);
+            state_.clipboardSyncSeq=data.value("syncSeq",uint64_t{0});
+            state_.clipboardSyncStatus=1;
+        }
         try {
-            const auto id=nextQualityRpc_++;
             const auto &text=data.at("text").get_ref<const std::string &>();
             if(!sendClipboard("TEXT_DATA_CHANNEL",clipboardSyncTextRpc(id,text))){
-                diagnostic("clipboard-set-unavailable");return;
+                finishClipboardSync(false);diagnostic("clipboard-set-unavailable");return;
             }
-            if(clipboardSync_.size()>=16)clipboardSync_.erase(clipboardSync_.begin());
-            clipboardSync_[id]=monotonicMs()+5000;
             diagnostic(("clipboard-set-id="+std::to_string(id)+"-bytes="+std::to_string(text.size())).c_str());
-        } catch(const std::invalid_argument &) {diagnostic("clipboard-set-invalid");}
+        } catch(const std::invalid_argument &) {finishClipboardSync(false);diagnostic("clipboard-set-invalid");}
     } else if(e=="clipboard-ack" && clipProbe_.enabled) {
         if(data.contains("ackId") && data["ackId"].is_number_unsigned() && data.contains("ok") && data["ok"].is_boolean())
             finishClipboard(data.at("ackId").get<uint64_t>(),data.at("ok").get<bool>());
@@ -1534,7 +1553,8 @@ void Client::handle(const Event &event) {
             ch->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
         }catch(...){finishTextInput(3,"文字发送失败，草稿已保留");}
     } else if(e=="text-input-ack" || e=="clipboard-sync-ack") {
-        if(clipboardSync_.erase(data.at("id").get<uint64_t>())){
+        if(clipboardSync_ && clipboardSync_->id==data.at("id").get<uint64_t>()){
+            finishClipboardSync(data.at("status").get<unsigned>()==1 && monotonicMs()<clipboardSync_->deadline);
             diagnostic(("clipboard-sync-ack-id="+std::to_string(data.at("id").get<uint64_t>())+
                         "-status="+std::to_string(data.at("status").get<unsigned>())).c_str());
             return;
@@ -2422,8 +2442,9 @@ void Client::disconnect() {
         std::lock_guard lock(inbox_->mutex);
         closeInputAdmission(inbox_->inputAdmission);
     }
-    {std::lock_guard lock(stateMutex_);clipboardQueue_.clear();state_.streamGeneration=0;}
-    clipboardReceiver_={};clipboardAcks_.clear();clipboardSync_.clear();
+    {std::lock_guard lock(stateMutex_);clipboardQueue_.clear();state_.streamGeneration=0;
+        state_.clipboardSyncSeq=0;state_.clipboardSyncStatus=0;}
+    clipboardReceiver_={};clipboardAcks_.clear();clipboardSync_.reset();
     nextEcho_=0;echoAttempts_=0;
 
     // Only clear the scheduled reconnect time, not the armed flag.
@@ -2445,14 +2466,14 @@ void Client::disconnect() {
     pendingPrivacy_.reset();
     {std::lock_guard lock(stateMutex_);state_.qualityPending=false;state_.settingApplyPending=false;
         // The user can cancel during reconnect, after this peer is already gone.
-        if(!state_.exiting && needsSuperScreenQuit(screenType(sourceScreens_,activeScreenId_),pendingScreen_))
+        if(!state_.exiting && superScreenState_.needsSuperScreenQuit(screenType(sourceScreens_,activeScreenId_)))
             state_.exitRecoveryNotice=exitRecoveryNotice(ExitResult::Unavailable);
         state_.privacyPending=false;state_.privacyKnown=false;state_.privacyMode=PrivacyMode::Off;state_.privacyRequestedMode=PrivacyMode::Unknown;state_.privacyNotice.clear();
         state_.desktopVirtual=false;state_.desktopScale=state_.desktopScaleRecommended=state_.desktopScaleRequested=0;
         state_.desktopScales.clear();state_.desktopScaleNotice.clear();
         state_.screens=Json::array();state_.screenCurrent=state_.screenRequested=-1;state_.screenNotice.clear();}
     desktopScaleRpc_=0;pendingScreen_.reset();pickedScreen_=false;hostDisplays_.clear();sourceScreens_=Json::array();
-    superScreen_=-1;screenCheckAt_=0;
+    superScreenState_={};superScreen_=-1;screenCheckAt_=0;
     connectedSince_=0;
     if (strictVideo_)
         strictVideo_->shutdown();

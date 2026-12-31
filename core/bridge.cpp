@@ -117,6 +117,7 @@ extern "C" char *yy_snapshot(void) {
             {"activeDeviceId", s.activeDeviceId},
             {"exiting", s.exiting}, {"exitRecoveryNotice", s.exitRecoveryNotice},
             {"streamGeneration", s.streamGeneration},
+            {"clipboardSyncSeq", s.clipboardSyncSeq}, {"clipboardSyncStatus", s.clipboardSyncStatus},
             {"controlChannelReady", s.controlChannelReady}, {"textChannelReady", s.textChannelReady},
             {"width", s.width}, {"height", s.height}, {"fps", s.fps}, {"quality", s.quality},
             {"maxBitrateMbps", s.maxBitrateMbps}, {"vsync", s.vsync}, {"hevc", s.hevc},

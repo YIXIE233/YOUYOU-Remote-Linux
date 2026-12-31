@@ -1,16 +1,22 @@
 //! Plain text only. The stream owns this state, including any deferred SDL write.
-const MAX_TEXT: usize = 30 * 1024;
+use std::time::{Duration, Instant};
 
-#[derive(PartialEq)]
-enum Source {
-    Local,
-    Remote,
-}
+const MAX_TEXT: usize = 30 * 1024;
+const TRANSFER_TTL: Duration = Duration::from_secs(28);
+const PASTE_WAIT: Duration = Duration::from_millis(300);
 
 struct Transfer {
     text: String,
     ack_id: u64,
     plain: bool,
+    expires: Instant,
+}
+
+struct HeldPaste {
+    key: i32,
+    releases: Vec<i32>,
+    seq: u64,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -28,7 +34,11 @@ pub struct Clipboard {
     generation: u64,
     baseline: bool,
     read_on_ready: bool,
-    last: Option<(Source, String)>,
+    last_local: Option<String>,
+    dirty: bool,
+    sync_seq: u64,
+    sync_deadline: Option<Instant>,
+    held: Option<HeldPaste>,
     fresh: bool,
     pending: Option<Transfer>,
 }
@@ -63,11 +73,23 @@ impl Clipboard {
     }
 
     fn should_read(&mut self, event: bool, ready: bool) -> bool {
-        if !self.baseline && !event && !self.read_on_ready {
-            return false;
+        let read = self.baseline || event || self.pending.is_some() || (self.read_on_ready && ready);
+        if read {
+            self.read_on_ready = !self.baseline && !ready;
         }
-        self.read_on_ready = !self.baseline && !ready;
-        !self.read_on_ready
+        read
+    }
+
+    fn prefer_local(&mut self, text: Option<&str>, nack: impl FnOnce(u64)) -> bool {
+        // Never replace an unreadable clipboard or a copy made in another window.
+        let compare = !self.baseline || self.pending.is_some();
+        let changed = text.is_none() || (compare && text != self.last_local.as_deref());
+        if changed {
+            if let Some(old) = self.pending.take() {
+                nack(old.ack_id);
+            }
+        }
+        changed
     }
 
     fn local(&mut self, text: &str) -> bool {
@@ -75,17 +97,74 @@ impl Clipboard {
             return false;
         }
         let baseline = std::mem::take(&mut self.baseline);
-        if text.is_empty() || !valid(text) {
-            self.last = None;
+        if self.last_local.as_deref() != Some(text) {
+            self.last_local = valid(text).then(|| text.to_owned());
+            self.dirty = !baseline && !text.is_empty() && self.last_local.is_some();
+            self.sync_deadline = None;
             self.fresh = false;
+        }
+        if !self.dirty || self.sync_deadline.is_some() {
             return false;
         }
-        if self.last.as_ref().is_some_and(|(_, last)| last == text) {
-            return false;
+        self.sync_seq += 1;
+        self.sync_deadline = Some(Instant::now() + Duration::from_secs(5));
+        true
+    }
+
+    fn sync_result(&mut self, seq: u64, status: u64, now: Instant) {
+        let Some(deadline) = self.sync_deadline else { return };
+        if now >= deadline {
+            self.sync_deadline = None;
+        } else if seq == self.sync_seq && matches!(status, 2 | 3) {
+            self.dirty = status != 2;
+            self.sync_deadline = None;
         }
-        self.last = Some((Source::Local, text.to_owned()));
-        self.fresh = false;
-        !baseline
+    }
+
+    pub fn holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub fn cancel_paste(&mut self) {
+        self.held = None;
+    }
+
+    fn flush_paste(&mut self, mut emit: impl FnMut(i32, bool)) {
+        if let Some(held) = self.held.take() {
+            emit(held.key, true);
+            for key in held.releases {
+                emit(key, false);
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: i32, down: bool, paste: bool, mut emit: impl FnMut(i32, bool)) {
+        if let Some(held) = &mut self.held {
+            // A fast chord can finish in one SDL batch. Keep its actual releases
+            // in order behind the paste key, without synthesizing any modifiers.
+            let modifier = matches!((held.key, key), (86, 0xa2 | 0xa3) | (45, 0xa0 | 0xa1));
+            if !down && (key == held.key || modifier) {
+                held.releases.push(key);
+                return;
+            }
+            self.flush_paste(&mut emit);
+        }
+        if down && paste && self.sync_deadline.is_some() {
+            self.held = Some(HeldPaste { key, releases: Vec::new(), seq: self.sync_seq, deadline: Instant::now() + PASTE_WAIT });
+        } else {
+            emit(key, down);
+        }
+    }
+
+    fn poll_paste(&mut self, now: Instant, emit: impl FnMut(i32, bool)) {
+        let Some(held) = &self.held else { return };
+        if held.seq == self.sync_seq && self.sync_deadline.is_some() {
+            if now < held.deadline {
+                return;
+            }
+            self.sync_deadline = None; // a later paste must retry this unconfirmed value
+        }
+        self.flush_paste(emit);
     }
 
     // Only an immediate rich replay of a successful plain write is redundant.
@@ -99,7 +178,7 @@ impl Clipboard {
             if pending_plain {
                 return None;
             }
-            if self.fresh && matches!(&self.last, Some((Source::Remote, text)) if *text == item.text) {
+            if self.fresh && self.last_local.as_ref() == Some(&item.text) {
                 self.fresh = false;
                 return None;
             }
@@ -109,6 +188,9 @@ impl Clipboard {
     }
 
     fn apply(&mut self, focused: bool, write: impl FnOnce(&str) -> bool) -> Option<(u64, bool)> {
+        if self.pending.as_ref().is_some_and(|p| p.expires <= Instant::now()) {
+            return self.pending.take().map(|p| (p.ack_id, false));
+        }
         if !focused {
             return None;
         }
@@ -117,7 +199,9 @@ impl Clipboard {
         self.fresh = ok && item.plain;
         if ok {
             self.baseline = false;
-            self.last = Some((Source::Remote, item.text));
+            self.last_local = Some(item.text);
+            self.dirty = false;
+            self.sync_deadline = None;
         }
         Some((item.ack_id, ok))
     }
@@ -125,7 +209,7 @@ impl Clipboard {
 
 #[cfg(target_os = "linux")]
 mod sdl {
-    use super::{Clipboard, Transfer};
+    use super::{Clipboard, Duration, Instant, Transfer, TRANSFER_TTL};
     use crate::{bridge::Core, Screen};
     use sdl2::keyboard::{Mod, Scancode};
     use serde_json::{json, Value};
@@ -156,9 +240,27 @@ mod sdl {
             Self::new(std::env::var("YY_CLIPBOARD").ok().as_deref())
         }
 
-        pub fn paste(&mut self, core: &Core, screen: &Screen, key: Scancode, mods: Mod) {
-            if paste_key(key, mods) {
-                self.event(core, screen);
+        pub fn prepare_paste(&mut self, core: &Core, screen: &Screen, key: Scancode, mods: Mod) -> bool {
+            if !self.enabled || !paste_key(key, mods) {
+                return false;
+            }
+            self.event(core, screen);
+            true
+        }
+
+        fn sync_state(&mut self, state: &Value) {
+            self.session(state["streamGeneration"].as_u64().unwrap_or(0));
+            self.sync_result(
+                state["clipboardSyncSeq"].as_u64().unwrap_or(0),
+                state["clipboardSyncStatus"].as_u64().unwrap_or(0),
+                Instant::now(),
+            );
+        }
+
+        pub fn poll(&mut self, core: &Core, emit: impl FnMut(i32, bool)) {
+            if self.holding() {
+                self.sync_state(&core.snapshot());
+                self.poll_paste(Instant::now(), emit);
             }
         }
 
@@ -168,26 +270,44 @@ mod sdl {
             }
         }
 
-        // The existing 250 ms session refresh drains only the private remote queue.
         // Read SDL on baseline, focus/clipboard events and immediately before paste.
         pub fn update(&mut self, core: &Core, screen: &Screen, state: &Value, event: bool) {
             if !self.enabled {
                 return;
             }
-            self.session(state["streamGeneration"].as_u64().unwrap_or(0));
+            self.sync_state(state);
             if self.generation == 0 {
                 return;
             }
             let focused = self.focus == super::Focus::Active && screen.window.has_input_focus();
             let clipboard = screen.video.clipboard();
+            let ready = state["textChannelReady"] == true;
+            let mut local_wins = false;
+            if focused && self.should_read(event, ready) {
+                let text = clipboard.clipboard_text().ok();
+                local_wins = self.prefer_local(text.as_deref(), |id| ack(core, id, false));
+                if let Some(text) = text.filter(|s| self.local(s)) {
+                    let data = json!({"text": text, "generation": self.generation, "syncSeq": self.sync_seq});
+                    if !ready || core.command("clipboard-set", &data).is_err() {
+                        self.sync_deadline = None;
+                    }
+                }
+            }
             let write = |s: &str| clipboard.set_clipboard_text(s).is_ok();
             for _ in 0..8 {
                 let Some(mut item) = core.take_clipboard() else { break };
                 let Value::String(text) = item["text"].take() else { continue };
+                let ack_id = item["ackId"].as_u64().unwrap_or(0);
+                if local_wins {
+                    ack(core, ack_id, false);
+                    continue;
+                }
+                let ttl = Duration::from_millis(item["ttlMs"].as_u64().unwrap_or(0));
                 let transfer = Transfer {
                     text,
-                    ack_id: item["ackId"].as_u64().unwrap_or(0),
+                    ack_id,
                     plain: item["source"] == "plain",
+                    expires: Instant::now() + ttl.min(TRANSFER_TTL),
                 };
                 if let Some(id) = self.accept_transfer(transfer) {
                     ack(core, id, false);
@@ -198,13 +318,6 @@ mod sdl {
             }
             if let Some((id, ok)) = self.apply(focused, write) {
                 ack(core, id, ok);
-            }
-            if focused && self.should_read(event, state["textChannelReady"] == true) {
-                if let Ok(text) = clipboard.clipboard_text() {
-                    if self.local(&text) {
-                        let _ = core.command("clipboard-set", &json!({"text": text, "generation": self.generation}));
-                    }
-                }
             }
         }
     }
@@ -221,7 +334,7 @@ mod tests {
     }
 
     fn transfer(text: &str, id: u64) -> Transfer {
-        Transfer { text: text.into(), ack_id: id, plain: id != 0 }
+        Transfer { text: text.into(), ack_id: id, plain: id != 0, expires: Instant::now() + TRANSFER_TTL }
     }
 
     #[test]
@@ -242,7 +355,7 @@ mod tests {
         assert!(state.should_read(false, false));
         assert!(!state.local("baseline"));
         assert!(!state.should_read(false, true));
-        assert!(!state.should_read(true, false));
+        assert!(state.should_read(true, false)); // compare on focus even if TEXT is down
         assert!(!state.should_read(false, false));
         assert!(state.should_read(false, true));
         assert!(state.local("new"));
@@ -301,12 +414,106 @@ mod tests {
     }
 
     #[test]
+    fn focus_drops_expired_transfer_and_preserves_a_new_local_copy() {
+        let mut state = stream();
+        assert!(!state.local("before"));
+        state.accept_transfer(transfer("expired", 7));
+        assert_eq!(state.apply(false, |_| panic!()), None);
+        state.pending.as_mut().unwrap().expires -= TRANSFER_TTL + Duration::from_secs(1);
+        assert!(!state.prefer_local(Some("before"), |_| panic!()));
+        assert_eq!(state.apply(true, |_| panic!()), Some((7, false)));
+
+        state.accept_transfer(transfer("stale", 8));
+        assert_eq!(state.apply(false, |_| panic!()), None);
+        assert!(state.should_read(true, false));
+        let mut rejected = None;
+        assert!(state.prefer_local(Some("fresh"), |id| rejected = Some(id)));
+        assert_eq!(rejected, Some(8));
+        assert!(state.local("fresh"));
+        assert_eq!(state.apply(true, |_| panic!()), None);
+
+        state.session(2);
+        state.accept_transfer(transfer("before baseline", 9));
+        assert!(state.prefer_local(Some("private"), |id| assert_eq!(id, 9)));
+        assert!(!state.local("private"));
+        assert_eq!(state.apply(true, |_| panic!()), None);
+    }
+
+    #[test]
+    fn failed_sync_retries_and_background_ack_never_pastes() {
+        let mut state = stream();
+        state.local("baseline");
+        assert!(state.local("new"));
+        let failed = state.sync_seq;
+        state.sync_result(failed, 3, Instant::now());
+        assert!(state.dirty && state.local("new"));
+        assert!(state.sync_seq > failed);
+        state.sync_result(failed, 2, Instant::now());
+        assert!(state.dirty && state.sync_deadline.is_some());
+        state.sync_result(state.sync_seq, 2, Instant::now());
+        state.poll_paste(Instant::now(), |_, _| panic!());
+        assert!(!state.dirty && !state.local("new"));
+    }
+
+    #[test]
+    fn user_paste_waits_for_matching_ack_and_forwards_each_edge_once() {
+        for (key, modifier) in [(86, 0xa2), (45, 0xa1)] {
+            let mut state = stream();
+            state.local("baseline");
+            assert!(state.local("new"));
+            state.key(key, true, true, |_, _| panic!());
+            state.key(key, false, false, |_, _| panic!());
+            state.key(modifier, false, false, |_, _| panic!());
+            state.sync_result(state.sync_seq + 1, 2, Instant::now());
+            state.poll_paste(Instant::now(), |_, _| panic!());
+            state.sync_result(state.sync_seq, 2, Instant::now());
+            let mut keys = Vec::new();
+            state.poll_paste(Instant::now(), |k, down| keys.push((k, down)));
+            assert_eq!(keys, [(key, true), (key, false), (modifier, false)]);
+            state.poll_paste(Instant::now(), |_, _| panic!());
+        }
+    }
+
+    #[test]
+    fn paste_timeout_failure_interruption_and_focus_loss() {
+        let mut state = stream();
+        state.local("baseline");
+        for failure in [false, true] {
+            assert!(state.local("new"));
+            state.key(86, true, true, |_, _| panic!());
+            let now = if failure {
+                state.sync_result(state.sync_seq, 3, Instant::now());
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_millis(300)
+            };
+            let mut keys = Vec::new();
+            state.poll_paste(now, |k, down| keys.push((k, down)));
+            state.key(86, false, false, |k, down| keys.push((k, down)));
+            assert_eq!(keys, [(86, true), (86, false)]);
+            assert!(state.dirty);
+        }
+        assert!(state.local("new"));
+        for (key, down) in [(65, false), (65, true)] {
+            state.key(86, true, true, |_, _| panic!());
+            state.key(86, false, false, |_, _| panic!());
+            let mut keys = Vec::new();
+            state.key(key, down, false, |k, d| keys.push((k, d)));
+            assert_eq!(keys, [(86, true), (86, false), (key, down)]);
+        }
+        state.key(86, true, true, |_, _| panic!());
+        state.cancel_paste();
+        state.sync_result(state.sync_seq, 2, Instant::now());
+        state.poll_paste(Instant::now(), |_, _| panic!());
+    }
+
+    #[test]
     fn disconnect_and_direct_switch_reset_state() {
         let mut state = stream();
         state.local("first");
         state.accept_transfer(transfer("queued", 4));
         state.session(0);
-        assert!(state.last.is_none() && state.pending.is_none() && !state.fresh);
+        assert!(state.last_local.is_none() && state.pending.is_none() && !state.fresh);
         assert!(!state.local("disconnected"));
         state.session(2);
         assert!(!state.local("next"));
@@ -323,6 +530,6 @@ mod tests {
         assert!(!state.local("one") && !state.local("two"));
         state.accept_transfer(transfer("ignored", 6));
         assert_eq!(state.apply(true, |_| panic!()), None);
-        assert!(state.last.is_none());
+        assert!(state.last_local.is_none());
     }
 }

@@ -68,11 +68,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 let mbps = std::env::var("YY_MBPS").ok().and_then(|m| m.parse().ok()).unwrap_or(0);
                 core.command("quality-settings", &stream_settings(&spec, mbps).ok_or(USAGE)?).map_err(text)?;
             }
-            let end = stream(&mut Screen::new()?, Some(&core), &device, &mut Prefs::load());
+            let mut screen = Screen::new()?;
+            let end = stream(&mut screen, Some(&core), &device, &mut Prefs::load());
             let notice = disconnect(&core);
-            if !notice.is_empty() {
-                eprintln!("{notice}");
-            }
+            report_recovery(&end, &notice, &screen.window);
             match end? {
                 End::Error(e) => Err(e),
                 _ => Ok(()),
@@ -98,6 +97,7 @@ fn app() -> Result<(), String> {
         };
         let end = stream(&mut screen, core.as_ref(), &device, &mut prefs);
         notice = core.as_ref().map(disconnect).unwrap_or_default();
+        report_recovery(&end, &notice, &screen.window);
         match end? {
             End::Quit => return Ok(()),
             End::User => {}
@@ -151,6 +151,20 @@ fn devices(core: &Core) -> Result<Vec<Value>, String> {
             _ if Instant::now() > deadline => return Err(format!("同步设备超时：{}", s["detail"])),
             _ => thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+fn quit_warning<'a>(end: &End, notice: &'a str) -> Option<&'a str> {
+    (matches!(end, End::Quit) && !notice.is_empty()).then_some(notice)
+}
+
+fn report_recovery(end: &Result<End, String>, notice: &str, window: &sdl2::video::Window) {
+    use sdl2::messagebox::{show_simple_message_box, MessageBoxFlag};
+    if !notice.is_empty() {
+        eprintln!("{notice}");
+    }
+    if let Some(message) = end.as_ref().ok().and_then(|end| quit_warning(end, notice)) {
+        let _ = show_simple_message_box(MessageBoxFlag::WARNING, "YOUYOU 远程", message, Some(window));
     }
 }
 
@@ -551,7 +565,8 @@ enum End {
 }
 
 /// Lets go of everything held on the host: keys, mouse buttons, touches, the pad.
-fn release(core: Option<&Core>, input: &mut input::InputState) {
+fn release(core: Option<&Core>, input: &mut input::InputState, clipboard: &mut clipboard::Clipboard) {
+    clipboard.cancel_paste();
     let Some(core) = core else { return };
     for v in input.release() {
         let _ = core.command("input", &v);
@@ -567,6 +582,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             let _ = core.command("input", &v);
         }
     };
+    let send_key = |key, down| send(input::key_event(key, down));
     while Frame::acquire().is_some() {} // a picture the last stream left untaken
     if let Some(core) = core {
         let auto_super = prefs.auto_super_for(device["device_id"].as_str().unwrap_or(""), std::env::var("YY_AUTO_SUPER").ok().as_deref());
@@ -610,6 +626,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             _ if backlog => 0,
             (true, true, _) => 0,
             (true, _, true) => 8,
+            _ if clipboard.holding() => 8,
             _ => 100,
         };
         let first = screen.pump.wait_event_timeout(timeout);
@@ -641,7 +658,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     if *win_event == WindowEvent::FocusLost {
                         clipboard.focus = clipboard::Focus::Lost;
                     }
-                    release(core, &mut input);
+                    release(core, &mut input, &mut clipboard);
                     (pointer, edge, pad_moved, combo) = (None, None, false, (false, false));
                     screen.ui.cancel_pointer();
                     continue;
@@ -653,7 +670,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                         if matches!(e, Event::KeyDown { repeat: true, .. }) {
                             continue;
                         }
-                        release(core, &mut input);
+                        release(core, &mut input, &mut clipboard);
                         (edge, pad_moved, combo) = (None, false, (false, false));
                         clipboard.switching_window();
                         screen.switch_window();
@@ -685,7 +702,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             if toggle && shown.is_some() {
                 (menu, side, redraw) = (!menu, 1.0, true);
                 if menu {
-                    release(core, &mut input);
+                    release(core, &mut input, &mut clipboard);
                 }
                 continue;
             }
@@ -706,7 +723,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     let from = edge.map_or(0.0, |e| e.1);
                     if (x * width - from).abs() >= SWIPE {
                         (menu, side, redraw, edge) = (true, if from < width / 2.0 { -1.0 } else { 1.0 }, true, None);
-                        release(core, &mut input);
+                        release(core, &mut input, &mut clipboard);
                     }
                     continue;
                 }
@@ -719,14 +736,16 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             match event {
                 // Nothing to control before the first picture shows where the screen is.
                 _ if core.is_none() || shown.is_none() => {}
-                Event::KeyDown { scancode: Some(s), keymod, repeat: false, .. } => {
-                    if let Some(core) = core {
-                        clipboard.paste(core, screen, s, keymod);
+                Event::KeyDown { scancode: Some(s), keymod, repeat: false, .. }
+                | Event::KeyUp { scancode: Some(s), keymod, .. } => {
+                    if let (Some(core), Some(key)) = (core, input::vk(s)) {
+                        let down = matches!(event, Event::KeyDown { .. });
+                        if !input.key(key, down) {
+                            continue;
+                        }
+                        let paste = down && clipboard.prepare_paste(core, screen, s, keymod);
+                        clipboard.key(key, down, paste, send_key);
                     }
-                    input::vk(s).and_then(|k| input.key(k, true)).map(send);
-                }
-                Event::KeyUp { scancode: Some(s), .. } => {
-                    input::vk(s).and_then(|k| input.key(k, false)).map(send);
                 }
                 // A mouse sends ~1000 moves/s: keep the last per batch, but never
                 // let a click or scroll overtake the move before it.
@@ -777,6 +796,9 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
                 _ => {}
             }
+        }
+        if let Some(core) = core {
+            clipboard.poll(core, send_key);
         }
         pointer.map(input::absolute_pointer).map(send);
         if let Some(p) = screen.pad.as_ref().filter(|_| pad_moved) {
@@ -867,7 +889,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         match action {
             Some(menu::Action::Close) => (menu, redraw) = (false, true),
             Some(menu::Action::ToggleFullscreen) => {
-                release(core, &mut input);
+                release(core, &mut input, &mut clipboard);
                 (edge, combo) = (None, (false, false));
                 clipboard.switching_window();
                 screen.switch_window();
@@ -908,6 +930,13 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_close_routes_recovery_notice_to_warning() {
+        let notice = "电脑屏幕恢复未确认，请检查电脑显示";
+        assert_eq!(quit_warning(&End::Quit, notice), Some(notice));
+        assert_eq!(quit_warning(&End::Quit, ""), None);
+        assert_eq!(quit_warning(&End::User, notice), None);
+    }
     #[test]
     fn empty_device_does_not_always_mean_disconnected() {
         let mut s = json!({"activeDeviceId": "", "stage": "reconnecting"});

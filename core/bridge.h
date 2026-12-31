@@ -20,7 +20,7 @@ int yy_command(const char *name, const char *json);
 char *yy_snapshot(void);
 void yy_free(char *text);
 /* Pass NULL for the singleton opened by yy_open. One-shot JSON with text,
- * ackId and source, or NULL when empty. Release with youyou_free. */
+ * ackId, source and remaining ttlMs, or NULL when empty. Release with youyou_free. */
 typedef struct youyou_core youyou_core;
 char *youyou_take_clipboard(youyou_core *core);
 void youyou_free(char *text);
