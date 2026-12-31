@@ -2,6 +2,8 @@
 #include "stream_limits.hpp"
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 #include <random>
@@ -138,6 +140,13 @@ static void message(Bytes &b, int field, const Bytes &s) {
 static void text(Bytes &b, int field, const std::string &s) {
     message(b, field, Bytes(s.begin(), s.end()));
 }
+ClipboardProbe clipboardProbe() {
+    const auto enabled = std::getenv("YY_CLIPBOARD");
+    if (enabled && std::string_view(enabled) == "0") return {};
+    const auto probe = std::getenv("YY_CLIP_PROBE");
+    const std::string_view mode = probe ? probe : "none";
+    return {true, mode == "opt" || mode == "both", mode == "echo" || mode == "both"};
+}
 Bytes connectOptions(int w, int h, int fps, int quality, int customMbps, bool hevc,
                      const std::string &secondScreenClient) {
     if (!streamSize(w, h))
@@ -182,6 +191,7 @@ Bytes connectOptions(int w, int h, int fps, int quality, int customMbps, bool he
     message(out, 4, decoder);
     integer(out, 8, 2);
     if (!secondScreenClient.empty()) text(out, 9, secondScreenClient);
+    if (clipboardProbe().options) message(out, 11, {8 * 8, 3}); // ff_clipboard only
     return out;
 }
 Bytes launchApp(uint64_t seq, const Json &app) {

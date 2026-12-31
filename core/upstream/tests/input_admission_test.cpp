@@ -40,6 +40,8 @@ int main() {
         uu::openInputAdmission(inbox.admission, inbox.generation);
         require(enqueue("input"), "connected input should enqueue");
         require(enqueue("text-input"), "connected text should enqueue");
+        for (const auto *command : {"clipboard-set", "clipboard-ack"})
+            require(uu::isPeerInputCommand(command) && enqueue(command), "clipboard must be peer-scoped");
         require(enqueue("text-input-cancel"), "keyboard cancellation belongs to the same peer");
         require(enqueue("system-action"), "connected system action should enqueue");
         require(!uu::isPeerInputCommand("connect") && !uu::isPeerInputCommand("login") &&
@@ -52,6 +54,8 @@ int main() {
             std::lock_guard lock(inbox.mutex);
             uu::closeInputAdmission(inbox.admission);
         }
+        require(!enqueue("clipboard-set") && !enqueue("clipboard-ack"),
+                "clipboard must be rejected during exit before generation changes");
         ++directOldReleases;
         ++inbox.generation;
         require(!enqueue("input"), "input after close must be dropped");

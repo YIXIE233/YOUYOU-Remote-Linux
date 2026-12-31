@@ -19,6 +19,11 @@ int yy_command(const char *name, const char *json);
 /* Login/session/stream state as one JSON object; release with yy_free. */
 char *yy_snapshot(void);
 void yy_free(char *text);
+/* Pass NULL for the singleton opened by yy_open. One-shot JSON with text,
+ * ackId and source, or NULL when empty. Release with youyou_free. */
+typedef struct youyou_core youyou_core;
+char *youyou_take_clipboard(youyou_core *core);
+void youyou_free(char *text);
 
 /* One decoded picture lent out of the decoder: NV12 in one DMA-BUF, luma at
  * offset 0 and chroma at uv_offset, both rows `stride` bytes apart. */

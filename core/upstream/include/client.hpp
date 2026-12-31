@@ -46,6 +46,7 @@ struct Snapshot {
     std::string stage = "idle", detail = "按 A 扫码登录，或按 X 使用短信验证码", qrUrl, nickname;
     Json devices = Json::array();
     bool authenticated = false, streaming = false;
+    uint64_t streamGeneration=0;
     int width = 1280, height = 720, fps = 30;
     int quality = 3, maxBitrateMbps = 0;
     bool vsync = true, hevc = false, qualityPending=false;
@@ -77,6 +78,7 @@ class Client {
         std::string type;
         Json data;
         uint64_t generation = 0;
+        std::shared_ptr<ClipboardPacket> clipboard{};
     };
     struct Inbox {
         std::mutex mutex;
@@ -113,6 +115,18 @@ class Client {
     std::map<int,std::set<std::string>> mouseOwners_;
     struct PendingText {uint64_t id;int64_t deadline;};
     std::optional<PendingText> pendingText_;
+    const ClipboardProbe clipProbe_=clipboardProbe();
+    ClipboardReceiver clipboardReceiver_;
+    std::deque<Json> clipboardQueue_; // protected by stateMutex_, never in Snapshot
+    struct ClipboardAck { Bytes header; std::string channel; int64_t deadline; };
+    std::map<uint64_t,ClipboardAck> clipboardAcks_;
+    std::map<uint64_t,int64_t> clipboardSync_;
+    int64_t nextEcho_=0;
+    unsigned echoAttempts_=0;
+    bool sendClipboard(const std::string &channel,const Bytes &bytes);
+    void finishClipboard(uint64_t id,bool ok);
+    void receiveClipboard(const ClipboardPacket &packet,const std::string &channel);
+    void tickClipboard(int64_t now);
     void finishTextInput(int result,const char *notice);
     bool gamepadConnected_=false,nativeTouchActive_=false;
     uint64_t touchPackets_=0,touchFailures_=0;unsigned touchPoints_=0;
@@ -223,6 +237,7 @@ class Client {
     Client(std::string key, std::string client, std::shared_ptr<Media> media);
     ~Client();
     Snapshot snapshot();
+    Json takeClipboard();
     void command(const std::string &name, Json data = nullptr);
     /// Latest network/media statistics for the on-screen network panel.
     StreamStatsSnapshot streamStats();

@@ -116,6 +116,7 @@ extern "C" char *yy_snapshot(void) {
             {"authenticated", s.authenticated}, {"streaming", s.streaming}, {"devices", s.devices},
             {"activeDeviceId", s.activeDeviceId},
             {"exiting", s.exiting}, {"exitRecoveryNotice", s.exitRecoveryNotice},
+            {"streamGeneration", s.streamGeneration},
             {"controlChannelReady", s.controlChannelReady}, {"textChannelReady", s.textChannelReady},
             {"width", s.width}, {"height", s.height}, {"fps", s.fps}, {"quality", s.quality},
             {"maxBitrateMbps", s.maxBitrateMbps}, {"vsync", s.vsync}, {"hevc", s.hevc},
@@ -159,3 +160,16 @@ extern "C" char *yy_snapshot(void) {
 }
 
 extern "C" void yy_free(char *text) { std::free(text); }
+
+extern "C" char *youyou_take_clipboard(youyou_core *handle) {
+    try {
+        std::lock_guard lock(coreMutex);
+        if (handle) throw std::invalid_argument("expected singleton core");
+        auto item = open().client->takeClipboard();
+        return item.is_null() ? nullptr : strdup(item.dump().c_str());
+    } catch (...) {
+        failed();
+        return nullptr;
+    }
+}
+extern "C" void youyou_free(char *text) { yy_free(text); }

@@ -102,8 +102,8 @@ std::optional<PrivacyRpcAck> parsePrivacyRpcAck(const uint8_t *data,size_t size)
     if(!outer.good() || !response || !header || !id || !body)return {};
     return out;
 }
-Bytes clipboardTextRpc(uint64_t id,const std::string &text){
-    if(!id || text.empty() || text.size()>2048 || text.find('\0')!=std::string::npos)
+static void validateClipboardText(const std::string &text){
+    if(text.size()>maxClipboardText || text.find('\0')!=std::string::npos)
         throw std::invalid_argument("Invalid text input size");
     // Validate UTF-8 before encoding a protobuf string; do not log its contents.
     for(size_t i=0;i<text.size();){
@@ -117,11 +117,261 @@ Bytes clipboardTextRpc(uint64_t id,const std::string &text){
         while(n--){const unsigned b=uint8_t(text[i++]);if((b&0xc0)!=0x80)throw std::invalid_argument("Invalid text encoding");cp=(cp<<6)|(b&63);}
         if(cp<min || cp>0x10ffff || (cp>=0xd800 && cp<=0xdfff))throw std::invalid_argument("Invalid text codepoint");
     }
+}
+std::vector<std::string> clipboardChunks(const std::string &text){
+    validateClipboardText(text);
+    std::vector<std::string> parts;
+    size_t start=0;
+    do {
+        auto end=std::min(text.size(),start+8192);
+        while(end<text.size() && (uint8_t(text[end])&0xc0)==0x80)--end;
+        parts.push_back(text.substr(start,end-start));
+        start=end;
+    } while(start<text.size());
+    return parts;
+}
+Bytes clipboardTextRpc(uint64_t id,const std::string &text){
+    if(!id || text.empty() || text.size()>2048)throw std::invalid_argument("Invalid text input size");
+    return clipboardSyncTextRpc(id,text);
+}
+Bytes clipboardSyncTextRpc(uint64_t id,const std::string &text,bool more){
+    if(!id)throw std::invalid_argument("Invalid request id");
+    validateClipboardText(text);
     // Mobile ClipboardTextChangeReq: Main21 -> RpcRequest10 -> {type1=1,text2}.
     Bytes change,header,rpc,out;integer(change,1,1);
     message(change,2,Bytes(text.begin(),text.end()));integer(header,1,id);
+    if(more)integer(change,3,1);
     message(rpc,1,header);message(rpc,10,change);
     integer(out,1,id);integer(out,2,nowMs());message(out,21,rpc);return out;
+}
+namespace {
+Bytes envelope(uint64_t seq,unsigned kind,const Bytes &body){
+    Bytes out;integer(out,1,seq);message(out,kind,body);return out;
+}
+Bytes rpcEnvelope(uint64_t seq,unsigned main,const Bytes &header,unsigned field,const Bytes &body){
+    Bytes rpc;message(rpc,1,header);message(rpc,field,body);return envelope(seq,main,rpc);
+}
+void checkClipboard(bool ok){
+    if(!ok)throw std::invalid_argument("Invalid clipboard message");
+}
+// Singular fields only. Missing proto3 scalars default to zero.
+Field member(const Field &parent,unsigned key,unsigned wire){
+    Field found,f;
+    Reader r(parent.data,parent.size);
+    while(r.next(f))if(f.key==key){
+        checkClipboard(!found.key && f.wire==wire);
+        found=f;
+    }
+    checkClipboard(r.good());
+    return found;
+}
+Field nested(const Field &parent,unsigned key){
+    auto f=member(parent,key,2);checkClipboard(f.key!=0);return f;
+}
+std::string stringField(const Field &parent,unsigned key){
+    auto f=member(parent,key,2);
+    return f.key?std::string(reinterpret_cast<const char *>(f.data),f.size):std::string{};
+}
+void stringMessage(Bytes &out,unsigned key,const std::string &value){
+    message(out,key,Bytes(value.begin(),value.end()));
+}
+}
+Bytes clipboardTextAckRpc(uint64_t seq,const Bytes &header,unsigned status){
+    checkClipboard(seq && !header.empty() && header.size()<=32 && (status==1 || status==2));
+    return rpcEnvelope(seq,22,header,6,{8,uint8_t(status)});
+}
+Bytes clipboardEchoRequest(uint64_t seq){
+    Bytes action;integer(action,1,0);message(action,4,{64,3});return envelope(seq,3,action);
+}
+Bytes clipboardEchoResponse(uint64_t seq,uint64_t reqSeq){
+    Bytes action;integer(action,1,1);
+    stringMessage(action,2,"{\"seq\":"+std::to_string(reqSeq)+"}");
+    message(action,4,{64,3});return envelope(seq,3,action);
+}
+std::optional<ClipboardEcho> parseClipboardEcho(const uint8_t *data,size_t size){
+    if(!data || !size || size>65536)return {};
+    try {
+        Field main{0,2,0,data,size};
+        auto seq=member(main,1,0),action=member(main,3,2);
+        if(!seq.key || !action.key)return {};
+        auto kind=member(action,1,0).value;
+        if(kind>1)return {};
+        auto flags=member(action,4,2);
+        return ClipboardEcho{seq.value,kind==0,flags.key && member(flags,8,0).value>=3};
+    } catch(const std::invalid_argument &) {}
+    return {};
+}
+std::optional<uint64_t> parseEchoRequestSeq(const uint8_t *data,size_t size){
+    auto echo=parseClipboardEcho(data,size);
+    if(echo && echo->request)return echo->seq;
+    return {};
+}
+bool parseEchoClipboardSupported(const uint8_t *data,size_t size){
+    auto echo=parseClipboardEcho(data,size);
+    return echo && echo->supported;
+}
+std::optional<ClipboardPacket> parseClipboardPacket(const uint8_t *data,size_t size){
+    if(!data || !size || size>65536)return {};
+    try {
+        Field main{0,2,0,data,size},body;
+        ClipboardPacket packet;
+        for(auto tag:{17u,21u,22u}){
+            auto f=member(main,tag,2);
+            if(!f.key)continue;
+            if(packet.main)return {};
+            packet.main=tag;
+            if(tag==17){body=f;continue;}
+            body=member(f,tag==21?9:5,2);
+            if(tag==21){
+                auto plain=member(f,10,2);
+                if(plain.key && body.key)return {};
+                if(plain.key)body=plain;
+            }
+            if(!body.key)return {};
+            packet.field=body.key;
+            auto h=nested(f,1);
+            if(h.size>32)return {};
+            packet.id=member(h,1,0).value;
+            if(!packet.id)return {};
+            packet.header.assign(h.data,h.data+h.size);
+        }
+        if(!packet.main)return {};
+        packet.body.assign(body.data,body.data+body.size);
+        return packet;
+    } catch(const std::invalid_argument &) {return {};}
+}
+std::optional<std::string> decodeClipboardUnicode(const Bytes &data){
+    if(data.size()%2 || data.size()>2*maxClipboardText+2)return {};
+    auto word=[&](size_t i){return unsigned(data[i])|(unsigned(data[i+1])<<8);};
+    std::string out;
+    for(size_t i=0;i<data.size();i+=2){
+        auto cp=word(i);
+        if(!cp){
+            if(i+2!=data.size())return {};
+            break;
+        }
+        if(cp>=0xd800 && cp<=0xdbff){
+            i+=2;
+            if(i>=data.size() || word(i)<0xdc00 || word(i)>0xdfff)return {};
+            cp=0x10000+((cp-0xd800)<<10)+(word(i)-0xdc00);
+        }else if(cp>=0xdc00 && cp<=0xdfff)return {};
+        if(cp<128)out.push_back(char(cp));
+        else {
+            int shift=cp<0x800?6:cp<0x10000?12:18;
+            out.push_back(char((shift==6?0xc0:shift==12?0xe0:0xf0)|(cp>>shift)));
+            while(shift){shift-=6;out.push_back(char(0x80|((cp>>shift)&63)));}
+        }
+        if(out.size()>maxClipboardText)return {};
+    }
+    return out;
+}
+void ClipboardReceiver::expire(int64_t now){
+    if(change.count && now>=change.deadline)change={};
+    if(rpc.count && now>=rpc.deadline)rpc={};
+    if(rich.request && now>=rich.deadline)rich={};
+}
+ClipboardReceiver::Result ClipboardReceiver::receive(const ClipboardPacket &p,int64_t now,uint64_t &seq){
+    expire(now);
+    Result result;
+    Field body{0,2,0,p.body.data(),p.body.size()};
+    if(p.main==17 || p.field==10){
+        auto &a=p.main==17?change:rpc;
+        try {
+            checkClipboard(body.size && body.size<=maxClipboardText+256);
+            const auto id=member(body,1,0).value,more=member(body,3,0).value;
+            checkClipboard(id<=UINT32_MAX && (p.main==17 || id==1) && more<=1);
+            auto text=stringField(body,2);
+            if(!a.count || a.id!=id)a={uint32_t(id),0,now+5000,{}};
+            checkClipboard(++a.count<=32 && a.text.size()+text.size()<=maxClipboardText &&
+                           text.find('\0')==std::string::npos);
+            a.text+=text;
+            if(more)return result;
+            // A UTF-8 scalar can span two wire fragments.
+            validateClipboardText(a.text);
+            result.text=std::move(a.text);
+        } catch(const std::invalid_argument &) {
+            result.status=2;
+            if(p.field==10)result.replies.push_back(clipboardTextAckRpc(seq++,p.header,2));
+        }
+        a={};
+        return result;
+    }
+    auto reply=[&](unsigned kind,const Bytes &payload){
+        Bytes clip;message(clip,kind,payload);
+        result.replies.push_back(rpcEnvelope(seq++,22,p.header,5,clip));
+    };
+    try {
+        checkClipboard(body.size!=0);
+        const auto list=member(body,1,2);
+        if(p.field==9 && list.key){
+            rich={};
+            reply(1,{});
+            Reader formats(list.data,list.size);Field f;
+            std::string name;
+            uint64_t id=0;
+            while(formats.next(f))if(f.key==1 && f.wire==2){
+                auto format=member(f,1,0).value;
+                if(format==13){id=13;name="CF_UNICODETEXT";continue;}
+                if(!name.empty())continue;
+                auto offered=stringField(f,2);
+                if(offered.empty())offered=stringField(f,3);
+                if(offered=="public.utf8-plain-text" || offered=="text/plain;charset=utf-8" || offered=="text/plain"){
+                    id=format;name=offered;
+                }
+            }
+            checkClipboard(formats.good());
+            if(name.empty())return result;
+            rich.key=uuid();rich.unicode=id==13;rich.request=seq++;rich.deadline=now+5000;
+            Bytes ask,header,clip;
+            integer(ask,1,id);stringMessage(ask,2,rich.key);stringMessage(ask,3,name);
+            integer(header,1,rich.request);message(clip,2,ask);
+            result.replies.push_back(rpcEnvelope(rich.request,21,header,9,clip));
+            return result;
+        }
+        if(!rich.request)return result;
+        if(p.field==5){
+            auto confirm=member(body,2,2);
+            if(!confirm.key || p.id!=rich.request || stringField(confirm,2)!=rich.key)return result;
+            auto status=member(confirm,1,0).value,count=member(confirm,3,0).value;
+            checkClipboard(status==1 && count && count<=4 && (!rich.count || rich.count==count));
+            result.status=1;rich.count=count;
+        }else{
+            auto block=member(body,3,2);
+            if(!block.key || stringField(block,1)!=rich.key)return result;
+            auto index=member(block,2,0).value;
+            auto data=nested(block,3);
+            checkClipboard(index<=4 && data.size<=2*maxClipboardText+2);
+            auto it=rich.blocks.find(unsigned(index));
+            if(it!=rich.blocks.end()){
+                checkClipboard(it->second.size()==data.size && std::equal(it->second.begin(),it->second.end(),data.data));
+            }else{
+                size_t total=data.size;
+                for(const auto &part:rich.blocks)total+=part.second.size();
+                checkClipboard(total<=2*maxClipboardText+2 && rich.blocks.size()<4);
+                rich.blocks.emplace(unsigned(index),Bytes(data.data,data.data+data.size));
+            }
+            Bytes ack;stringMessage(ack,1,rich.key);integer(ack,2,index);integer(ack,3,1);reply(3,ack);
+        }
+        if(!rich.count || rich.blocks.size()<rich.count)return result;
+        checkClipboard(rich.blocks.size()==rich.count);
+        unsigned index=rich.blocks.count(0)?0:1;
+        Bytes bytes;
+        for(const auto &part:rich.blocks){
+            checkClipboard(part.first==index++);
+            bytes.insert(bytes.end(),part.second.begin(),part.second.end());
+        }
+        if(rich.unicode){
+            result.text=decodeClipboardUnicode(bytes);
+            checkClipboard(result.text.has_value());
+        }else{
+            if(!bytes.empty() && !bytes.back())bytes.pop_back();
+            std::string text(bytes.begin(),bytes.end());
+            validateClipboardText(text);
+            result.text=std::move(text);
+        }
+    } catch(const std::invalid_argument &) {result.status=2;}
+    rich={};
+    return result;
 }
 std::optional<TextRpcAck> parseTextRpcAck(const uint8_t *data,size_t size)noexcept{
     if(!data || !size || size>65536)return {};

@@ -3,6 +3,7 @@
 //! player and its pages: SDL window, zero-copy video, input, lobby and menu.
 mod bridge;
 mod clip;
+mod clipboard;
 mod input;
 mod lobby;
 mod menu;
@@ -458,6 +459,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             .map_err(|e| e.to_string())?;
     }
     let alias = device["alias"].as_str().unwrap_or("电脑").to_string();
+    let mut clipboard = clipboard::Clipboard::from_env();
     let mut input = input::InputState::default();
     input.set_desktop_mouse(prefs.touch_mouse);
     let mut shown: Option<Frame> = None;
@@ -513,6 +515,12 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
                 Event::Window { win_event: WindowEvent::SizeChanged(..) | WindowEvent::Exposed, .. } => {
                     redraw = true;
+                    continue;
+                }
+                Event::ClipboardUpdate { .. } | Event::Window { win_event: WindowEvent::FocusGained, .. } => {
+                    if let Some(core) = core {
+                        clipboard.event(core, screen);
+                    }
                     continue;
                 }
                 Event::Window { win_event: WindowEvent::FocusLost, .. } => {
@@ -586,7 +594,10 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             match event {
                 // Nothing to control before the first picture shows where the screen is.
                 _ if core.is_none() || shown.is_none() => {}
-                Event::KeyDown { scancode: Some(s), repeat: false, .. } => {
+                Event::KeyDown { scancode: Some(s), keymod, repeat: false, .. } => {
+                    if let Some(core) = core {
+                        clipboard.paste(core, screen, s, keymod);
+                    }
                     input::vk(s).and_then(|k| input.key(k, true)).map(send);
                 }
                 Event::KeyUp { scancode: Some(s), .. } => {
@@ -650,6 +661,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         if let Some(core) = core.filter(|_| polled.elapsed() >= Duration::from_millis(250)) {
             polled = Instant::now();
             let s = core.snapshot();
+            clipboard.update(core, screen, &s, false);
             let (stage, detail) = (s["stage"].as_str().unwrap_or(""), s["detail"].as_str().unwrap_or(""));
             let line = format!("{stage} {detail}");
             if line != logged {

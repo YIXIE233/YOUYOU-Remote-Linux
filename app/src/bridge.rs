@@ -24,6 +24,8 @@ extern "C" {
     fn yy_command(name: *const c_char, json: *const c_char) -> c_int;
     fn yy_snapshot() -> *mut c_char;
     fn yy_free(text: *mut c_char);
+    fn youyou_take_clipboard(core: *mut c_void) -> *mut c_char;
+    fn youyou_free(text: *mut c_char);
     fn yy_frame_acquire(out: *mut RawFrame) -> c_int;
     fn yy_frame_next(out: *mut RawFrame) -> c_int;
     fn yy_frame_release(frame: *const RawFrame);
@@ -61,6 +63,15 @@ impl Core {
             return Err(error());
         }
         Ok(())
+    }
+    pub fn take_clipboard(&self) -> Option<Value> {
+        let text = unsafe { youyou_take_clipboard(std::ptr::null_mut()) };
+        if text.is_null() {
+            return None;
+        }
+        let value = serde_json::from_slice(unsafe { CStr::from_ptr(text) }.to_bytes()).ok();
+        unsafe { youyou_free(text) };
+        value
     }
     pub fn snapshot(&self) -> Value {
         let text = unsafe { yy_snapshot() };
