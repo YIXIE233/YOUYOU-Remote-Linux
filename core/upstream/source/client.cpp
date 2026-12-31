@@ -524,6 +524,7 @@ void Client::setState(const std::string &stage, const std::string &detail) {
     state_.stage = stage;
     state_.detail = detail;
     state_.streaming = stage == "connected";
+    state_.streamGeneration=state_.streaming?generation_:0;
     state_.authenticated = api_->authenticated();
 }
 void Client::post(std::string type, Json data, uint64_t generation) {
@@ -547,6 +548,65 @@ void Client::drainEvents() {
         if(e.generation && e.generation!=generation_) return;
         handle(e);
     });
+}
+Json Client::takeClipboard() {
+    std::lock_guard lock(stateMutex_);
+    if(!state_.streamGeneration || clipboardQueue_.empty())return nullptr;
+    auto entry=std::move(clipboardQueue_.front());
+    clipboardQueue_.pop_front();
+    return entry;
+}
+bool Client::sendClipboard(const std::string &channel,const Bytes &bytes) {
+    try {
+        auto it=channels_.find(channel);
+        if(it==channels_.end() || !it->second->isOpen() || it->second->bufferedAmount()>65536)return false;
+        it->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
+        return true; // libdatachannel also accepts queued sends
+    } catch(...) {diagnostic("clipboard-send-failed");return false;}
+}
+void Client::finishClipboard(uint64_t id,bool ok) {
+    auto it=clipboardAcks_.find(id);
+    if(it==clipboardAcks_.end())return;
+    const auto status=ok && monotonicMs()<it->second.deadline?1:2;
+    sendClipboard(it->second.channel,clipboardTextAckRpc(nextQualityRpc_++,it->second.header,status));
+    diagnostic(("clipboard-ack-id="+std::to_string(id)+"-status="+std::to_string(status)).c_str());
+    clipboardAcks_.erase(it);
+}
+void Client::receiveClipboard(const ClipboardPacket &packet,const std::string &channel) {
+    const auto now=monotonicMs();
+    auto result=clipboardReceiver_.receive(packet,now,nextQualityRpc_);
+    diagnostic(("clipboard-"+channel+"-main="+std::to_string(packet.main)+"-field="+std::to_string(packet.field)+
+                "-bytes="+std::to_string(packet.body.size())+"-id="+std::to_string(packet.id)+
+                "-status="+std::to_string(result.status)).c_str());
+    for(const auto &reply:result.replies)sendClipboard(channel,reply);
+    if(!result.text)return;
+    const bool plain=packet.main==17 || packet.field==10;
+    // Use a local ticket, never a peer-selected id that could recur on reconnect.
+    uint64_t ticket=0,evicted=0;
+    if(packet.field==10){
+        if(clipboardAcks_.size()>=16)finishClipboard(clipboardAcks_.begin()->first,false);
+        ticket=nextQualityRpc_++;
+        clipboardAcks_.emplace(ticket,ClipboardAck{packet.header,channel,now+30000});
+    }
+    {
+        std::lock_guard lock(stateMutex_);
+        if(clipboardQueue_.size()>=8){
+            evicted=clipboardQueue_.front().at("ackId").get<uint64_t>();
+            clipboardQueue_.pop_front();
+        }
+        clipboardQueue_.push_back({{"text",std::move(*result.text)},{"ackId",ticket},{"source",plain?"plain":"rich"}});
+    }
+    if(evicted)finishClipboard(evicted,false);
+}
+void Client::tickClipboard(int64_t now) {
+    clipboardReceiver_.expire(now);
+    while(!clipboardAcks_.empty() && clipboardAcks_.begin()->second.deadline<=now)
+        finishClipboard(clipboardAcks_.begin()->first,false);
+    while(!clipboardSync_.empty() && clipboardSync_.begin()->second<=now)clipboardSync_.erase(clipboardSync_.begin());
+    if(nextEcho_ && now>=nextEcho_){
+        sendClipboard(systemActionChannel,clipboardEchoRequest(nextQualityRpc_++));
+        nextEcho_=++echoAttempts_<3?now+1000:0;
+    }
 }
 void Client::finishTextInput(int result,const char *notice) {
     pendingText_.reset();
@@ -574,6 +634,7 @@ void Client::run() {
                 reconnectAttempts_=0;connectedSince_=0;
             }
             tickQuality();
+            if(clipProbe_.enabled)tickClipboard(monotonicMs());
             tickVideoScale();
             if(pendingScreen_ && monotonicMs()>=pendingScreen_->deadline){
                 diagnostic("select-screen-timeout");
@@ -1343,7 +1404,31 @@ void Client::handle(const Event &event) {
     } else if(e=="text-channel-state") {
         std::lock_guard lock(stateMutex_);state_.textChannelReady=data.get<bool>();
     } else if(e=="control-channel-state") {
+        if(clipProbe_.echo && echoAttempts_<3)nextEcho_=data.get<bool>()?monotonicMs():0;
         std::lock_guard lock(stateMutex_);state_.controlChannelReady=data.get<bool>();
+    } else if(event.clipboard) {
+        receiveClipboard(*event.clipboard,data.get<std::string>());
+    } else if(e=="clipboard-echo" && clipProbe_.echo) {
+        diagnostic(data.at("supported").get<bool>()?"clipboard-echo-supported=1":"clipboard-echo-supported=0");
+        if(data.at("request").get<bool>())
+            sendClipboard(systemActionChannel,clipboardEchoResponse(nextQualityRpc_++,data.at("seq").get<uint64_t>()));
+        else nextEcho_=0;
+    } else if(e=="clipboard-set" && clipProbe_.enabled) {
+        if(!snapshot().streaming || !data.contains("text") || !data["text"].is_string() ||
+           (data.contains("generation") && data["generation"]!=generation_))return;
+        try {
+            const auto id=nextQualityRpc_++;
+            const auto &text=data.at("text").get_ref<const std::string &>();
+            if(!sendClipboard("TEXT_DATA_CHANNEL",clipboardSyncTextRpc(id,text))){
+                diagnostic("clipboard-set-unavailable");return;
+            }
+            if(clipboardSync_.size()>=16)clipboardSync_.erase(clipboardSync_.begin());
+            clipboardSync_[id]=monotonicMs()+5000;
+            diagnostic(("clipboard-set-id="+std::to_string(id)+"-bytes="+std::to_string(text.size())).c_str());
+        } catch(const std::invalid_argument &) {diagnostic("clipboard-set-invalid");}
+    } else if(e=="clipboard-ack" && clipProbe_.enabled) {
+        if(data.contains("ackId") && data["ackId"].is_number_unsigned() && data.contains("ok") && data["ok"].is_boolean())
+            finishClipboard(data.at("ackId").get<uint64_t>(),data.at("ok").get<bool>());
     } else if(e=="text-input-cancel") {
         if(pendingText_)finishTextInput(3,"已取消文字发送");
     } else if(e=="text-input") {
@@ -1361,8 +1446,13 @@ void Client::handle(const Event &event) {
             // CB_SUCCEEDED response may trigger Ctrl+V on the control channel.
             ch->second->send(reinterpret_cast<const std::byte *>(bytes.data()),bytes.size());
         }catch(...){finishTextInput(3,"文字发送失败，草稿已保留");}
-    } else if(e=="text-input-ack") {
-        if(!pendingText_ || data.at("id").get<uint64_t>()!=pendingText_->id)return;
+    } else if(e=="text-input-ack" || e=="clipboard-sync-ack") {
+        if(clipboardSync_.erase(data.at("id").get<uint64_t>())){
+            diagnostic(("clipboard-sync-ack-id="+std::to_string(data.at("id").get<uint64_t>())+
+                        "-status="+std::to_string(data.at("status").get<unsigned>())).c_str());
+            return;
+        }
+        if(e=="clipboard-sync-ack" || !pendingText_ || data.at("id").get<uint64_t>()!=pendingText_->id)return;
         if(data.at("status").get<unsigned>()!=1){finishTextInput(3,"电脑未接受文字，草稿已保留");return;}
         if(heldKeys_.count(17) || heldKeys_.count(86)){
             finishTextInput(3,"文字已同步，请松开 Ctrl 和 V 后手动粘贴");return;
@@ -1889,28 +1979,35 @@ void Client::beginPeer(const Json &result) {
             const std::string labelText=label;
             const bool traceChannel=labelText!="TEXT_DATA_CHANNEL" && labelText!="FILE_DATA_CHANNEL";
             std::weak_ptr<Inbox> inbox=inbox_;const auto generation=generation_;
-            channel->onMessage([inbox,generation,acceptRpc,streamerData,labelText,traceChannel](rtc::message_variant message) {
+            const bool clipChannel=labelText==systemActionChannel || labelText=="TEXT_DATA_CHANNEL";
+            channel->onMessage([inbox,generation,acceptRpc,streamerData,labelText,traceChannel,clipChannel,probe=clipProbe_](rtc::message_variant message) {
                 const uint8_t *bytes=nullptr;size_t size=0;
                 if(auto *binary=std::get_if<rtc::binary>(&message)){bytes=reinterpret_cast<const uint8_t *>(binary->data());size=binary->size();}
                 else if(auto *text=std::get_if<std::string>(&message)){bytes=reinterpret_cast<const uint8_t *>(text->data());size=text->size();}
                 const auto screens=parseScreenSources(bytes,size);
                 const auto settingSync=parseCaptureSettingSync(bytes,size);
                 const auto ack=acceptRpc?parseCaptureRpcAck(bytes,size):std::optional<CaptureRpcAck>{};
-                const auto textAck=acceptRpc?parseTextRpcAck(bytes,size):std::optional<TextRpcAck>{};
+                const auto textAck=(acceptRpc || (clipChannel && probe.enabled))?parseTextRpcAck(bytes,size):std::optional<TextRpcAck>{};
+                auto clip=clipChannel && probe.enabled?parseClipboardPacket(bytes,size):std::optional<ClipboardPacket>{};
+                const auto echo=clipChannel && probe.echo?parseClipboardEcho(bytes,size):std::optional<ClipboardEcho>{};
                 const auto privacyAck=acceptRpc?parsePrivacyRpcAck(bytes,size):std::optional<PrivacyRpcAck>{};
                 std::string streamerShape,channelShape;
                 if(verboseDiagnostics() && streamerData)
                     streamerShape=streamerDataShape(bytes,size);
-                if(verboseDiagnostics() && traceChannel && size && !screens && !ack && !textAck)
+                if(verboseDiagnostics() && traceChannel && size && !screens && !ack && !textAck && !clip && !echo)
                     channelShape=streamerDataShape(bytes,size);
                 if(!streamerShape.empty())
                     diagnostic(("streamer-data-"+streamerShape).c_str());
                 if(!channelShape.empty())
                     diagnostic(("channel-data-"+labelText+"-"+channelShape).c_str());
-                if(!screens && !ack && !textAck && !privacyAck && !settingSync)return;
+                if(!screens && !ack && !textAck && !privacyAck && !settingSync && !clip && !echo)return;
                 if(auto queue=inbox.lock()){
                     std::lock_guard lock(queue->mutex);
                     if(queue->events.size()>124)return;
+                    if(clip)queue->events.push_back({"clipboard-receive",labelText,generation,
+                                                     std::make_shared<ClipboardPacket>(std::move(*clip))});
+                    if(echo)queue->events.push_back({"clipboard-echo",{{"seq",echo->seq},{"request",echo->request},
+                                                                     {"supported",echo->supported}},generation});
                     if(screens){
                         Json all=Json::array();
                         for(const auto &s:screens->all)
@@ -1935,7 +2032,8 @@ void Client::beginPeer(const Json &result) {
                         if(!summary.empty())queue->events.push_back({"screen-wire",summary,generation});
                     }
                     if(ack)queue->events.push_back({"quality-rpc-ack",{{"id",ack->requestId},{"capture",ack->capture},{"errors",ack->errors},{"entries",ack->entries},{"code",ack->errorCode},{"other",ack->otherFields},{"super",ack->superScreen}},generation});
-                    if(textAck)queue->events.push_back({"text-input-ack",{{"id",textAck->requestId},{"status",textAck->status}},generation});
+                    if(textAck)queue->events.push_back({acceptRpc?"text-input-ack":"clipboard-sync-ack",
+                        {{"id",textAck->requestId},{"status",textAck->status}},generation});
                     if(privacyAck)queue->events.push_back({"privacy-screen-ack",{{"id",privacyAck->requestId},{"code",privacyAck->errorCode},{"requested_mode",unsigned(privacyAck->requestedMode)},{"current_mode",unsigned(privacyAck->currentMode)}},generation});
                     queue->cv.notify_one();
                 }
@@ -2237,6 +2335,9 @@ void Client::disconnect() {
         std::lock_guard lock(inbox_->mutex);
         closeInputAdmission(inbox_->inputAdmission);
     }
+    {std::lock_guard lock(stateMutex_);clipboardQueue_.clear();state_.streamGeneration=0;}
+    clipboardReceiver_={};clipboardAcks_.clear();clipboardSync_.clear();
+    nextEcho_=0;echoAttempts_=0;
 
     // Only clear the scheduled reconnect time, not the armed flag.
     // reconnectArmed_ is set when user initiates connection and should persist

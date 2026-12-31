@@ -16,6 +16,7 @@ inline bool isPeerInputCommand(const std::string &name) {
     // Short-lived remote actions. Login/refresh/connect/local config stay
     // generation 0 and are intentionally not gated here.
     return name == "input" || name == "release" || name == "text-input" ||
+           name == "clipboard-set" || name == "clipboard-ack" ||
            name == "text-input-cancel" || name == "system-action" || name == "privacy-screen";
 }
 

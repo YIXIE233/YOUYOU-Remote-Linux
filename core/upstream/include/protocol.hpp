@@ -16,6 +16,8 @@ std::string sign(const std::string &key, const std::string &method, const std::s
 Headers requestHeaders(const std::string &key, const std::string &method, const std::string &path,
                        const std::string &body, const std::string &client, const std::string &device,
                        const std::string &user, int64_t timestamp);
+struct ClipboardProbe { bool enabled, options, echo; };
+ClipboardProbe clipboardProbe();
 Bytes connectOptions(int width = 1280, int height = 720, int fps = 30, int quality = 3, int customMbps = 0,
                      bool hevc = false, const std::string &secondScreenClient = {});
 Bytes launchApp(uint64_t seq, const Json &app);

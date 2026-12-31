@@ -26,6 +26,41 @@ struct PrivacyRpcAck {uint64_t requestId=0;int errorCode=0;PrivacyMode requested
 Bytes privacyScreenRpc(uint64_t requestId,PrivacyMode mode);
 std::optional<PrivacyRpcAck> parsePrivacyRpcAck(const uint8_t *data,size_t size) noexcept;
 Bytes clipboardTextRpc(uint64_t requestId,const std::string &text);
+inline constexpr size_t maxClipboardText=30*1024;
+Bytes clipboardSyncTextRpc(uint64_t id,const std::string &text,bool more=false);
+std::vector<std::string> clipboardChunks(const std::string &text);
+Bytes clipboardTextAckRpc(uint64_t seq,const Bytes &header,unsigned status);
+Bytes clipboardEchoRequest(uint64_t seq);
+Bytes clipboardEchoResponse(uint64_t seq,uint64_t reqSeq);
+struct ClipboardEcho { uint64_t seq; bool request,supported; };
+std::optional<ClipboardEcho> parseClipboardEcho(const uint8_t *data,size_t size);
+std::optional<uint64_t> parseEchoRequestSeq(const uint8_t *data,size_t size);
+bool parseEchoClipboardSupported(const uint8_t *data,size_t size);
+struct ClipboardPacket {
+    unsigned main=0,field=0;
+    uint64_t id=0;
+    Bytes header,body;
+};
+std::optional<ClipboardPacket> parseClipboardPacket(const uint8_t *data,size_t size);
+std::optional<std::string> decodeClipboardUnicode(const Bytes &data);
+struct ClipboardReceiver {
+    struct Assembly { uint32_t id=0; unsigned count=0; int64_t deadline=0; std::string text; };
+    Assembly change,rpc;
+    struct Rich {
+        std::string key;
+        uint64_t request=0,count=0;
+        int64_t deadline=0;
+        bool unicode=false;
+        std::map<unsigned,Bytes> blocks;
+    } rich;
+    struct Result {
+        std::optional<std::string> text;
+        std::vector<Bytes> replies;
+        unsigned status=0;
+    };
+    void expire(int64_t now);
+    Result receive(const ClipboardPacket &packet,int64_t now,uint64_t &seq);
+};
 std::optional<TextRpcAck> parseTextRpcAck(const uint8_t *data,size_t size) noexcept;
 std::optional<ScreenSourceInfo> parseScreenSources(const uint8_t *data,size_t size) noexcept;
 // Diagnostic-only bounded protobuf field summary. It never includes payload
