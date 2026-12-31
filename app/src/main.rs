@@ -564,6 +564,11 @@ enum End {
     Error(String),
 }
 
+fn send_pointer(clipboard: &mut clipboard::Clipboard, packet: Value, mut send: impl FnMut(Value)) {
+    clipboard.flush_paste(|key, down| send(input::key_event(key, down)));
+    send(packet);
+}
+
 /// Lets go of everything held on the host: keys, mouse buttons, touches, the pad.
 fn release(core: Option<&Core>, input: &mut input::InputState, clipboard: &mut clipboard::Clipboard) {
     clipboard.cancel_paste();
@@ -733,6 +738,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
                 _ => {}
             }
+            let mut forward = |packet| send_pointer(&mut clipboard, packet, send);
             match event {
                 // Nothing to control before the first picture shows where the screen is.
                 _ if core.is_none() || shown.is_none() => {}
@@ -755,40 +761,40 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 Event::MouseButtonDown { which, mouse_btn, x, y, .. } if which != TOUCH_MOUSE => {
                     if let (Some(b), Some(p)) = (input::button(mouse_btn), input::image_point(view, drawable, local(x, y), false)) {
                         pointer = None;
-                        send(input::absolute_pointer(p));
-                        input.mouse(b, true).map(send);
+                        forward(input::absolute_pointer(p));
+                        input.mouse(b, true).map(forward);
                     }
                 }
                 Event::MouseButtonUp { which, mouse_btn, .. } if which != TOUCH_MOUSE => {
-                    pointer.take().map(input::absolute_pointer).map(send);
-                    input::button(mouse_btn).and_then(|b| input.mouse(b, false)).map(send);
+                    pointer.take().map(input::absolute_pointer).map(&mut forward);
+                    input::button(mouse_btn).and_then(|b| input.mouse(b, false)).map(forward);
                 }
                 Event::MouseWheel { precise_x, precise_y, direction, .. } => {
-                    pointer.take().map(input::absolute_pointer).map(send);
+                    pointer.take().map(input::absolute_pointer).map(&mut forward);
                     let notch = if direction == MouseWheelDirection::Flipped { -120.0 } else { 120.0 };
-                    send(json!({"action": "mouse_scroll", "delta_x": (notch * precise_x).round() as i32,
+                    forward(json!({"action": "mouse_scroll", "delta_x": (notch * precise_x).round() as i32,
                         "delta_y": (notch * precise_y).round() as i32}));
                 }
                 // New contacts in the black bars are ignored; moving ones are clamped to the picture.
                 Event::FingerDown { touch_id, finger_id, x, y, .. } if touch_id != -1 => {
                     let p = input::image_point(view, drawable, (x, y), false);
                     match input.desktop_mouse.as_mut() {
-                        Some(mouse) => mouse.press((touch_id, finger_id), p).into_iter().flatten().for_each(send),
-                        None => input.finger((touch_id, finger_id), p, true).into_iter().for_each(send),
+                        Some(mouse) => mouse.press((touch_id, finger_id), p).into_iter().flatten().for_each(forward),
+                        None => input.finger((touch_id, finger_id), p, true).into_iter().for_each(forward),
                     }
                 }
                 Event::FingerMotion { touch_id, finger_id, x, y, .. } if touch_id != -1 => {
                     let p = input::image_point(view, drawable, (x, y), true);
                     match input.desktop_mouse.as_mut() {
-                        Some(mouse) => mouse.motion((touch_id, finger_id), p).into_iter().for_each(send),
-                        None => input.finger((touch_id, finger_id), p, false).into_iter().for_each(send),
+                        Some(mouse) => mouse.motion((touch_id, finger_id), p).into_iter().for_each(forward),
+                        None => input.finger((touch_id, finger_id), p, false).into_iter().for_each(forward),
                     }
                 }
                 Event::FingerUp { touch_id, finger_id, x, y, .. } if touch_id != -1 => {
                     let p = input::image_point(view, drawable, (x, y), true);
                     match input.desktop_mouse.as_mut() {
-                        Some(mouse) => mouse.lift((touch_id, finger_id), p).into_iter().flatten().for_each(send),
-                        None => input.finger((touch_id, finger_id), None, false).into_iter().for_each(send),
+                        Some(mouse) => mouse.lift((touch_id, finger_id), p).into_iter().flatten().for_each(forward),
+                        None => input.finger((touch_id, finger_id), None, false).into_iter().for_each(forward),
                     }
                 }
                 Event::ControllerButtonDown { .. } | Event::ControllerButtonUp { .. } | Event::ControllerAxisMotion { .. } => {
@@ -798,7 +804,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             }
         }
         if let Some(core) = core {
-            clipboard.poll(core, send_key);
+            clipboard.poll(core, screen, send_key);
         }
         pointer.map(input::absolute_pointer).map(send);
         if let Some(p) = screen.pad.as_ref().filter(|_| pad_moved) {
