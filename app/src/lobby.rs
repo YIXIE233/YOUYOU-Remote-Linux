@@ -81,13 +81,6 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
         for e in events {
             match &e {
                 Event::Quit { .. } => return Ok(Exit::Quit),
-                e if crate::fullscreen_key(e) => {
-                    if matches!(e, Event::KeyDown { repeat: false, .. }) {
-                        screen.switch_window();
-                        drawable = screen.geometry(prefs.scale()).1;
-                    }
-                    continue;
-                }
                 e if crate::display_event(e) => {
                     screen.refresh_display_metrics()?;
                     drawable = screen.geometry(prefs.scale()).1;
@@ -121,14 +114,8 @@ pub fn run(screen: &mut Screen, core: &mut Option<Core>, prefs: &mut Prefs, noti
             screen.ui.clear(BG);
             let panel = screen.native_panel_size();
             let exit = lobby.draw(&mut screen.ui, core.as_ref(), &mut snap, prefs, panel);
-            let button = Rect::new(screen.ui.size.0 - 124.0, 14.0, 108.0, 44.0);
-            let label = crate::window_label(screen.fullscreen());
-            let toggle = screen.ui.button("window", button, label, None, Kind::Plain, true);
             screen.ui.end();
             screen.window.gl_swap_window();
-            if toggle {
-                screen.switch_window();
-            }
             if let Some(exit) = exit {
                 return Ok(exit);
             }
@@ -397,7 +384,7 @@ impl Lobby {
         let nickname = s["nickname"].as_str().filter(|n| !n.is_empty()).unwrap_or("账号");
         let nickname = if w < 540.0 { String::new() } else { ui.clip(nickname, (w - 540.0).clamp(44.0, 180.0), 16.0, true) };
         let aw = ui.measure(&nickname, 16.0, true) + 56.0;
-        let account = Rect::new(w - 132.0 - aw, 14.0, aw, 44.0);
+        let account = Rect::new(w - 16.0 - aw, 14.0, aw, 44.0);
         if ui.button("account", account, &nickname, Some("account"), Kind::Text, true) {
             self.page = Page::Account;
         }
@@ -447,7 +434,7 @@ impl Lobby {
         let detail = s["detail"].as_str().unwrap_or("");
         y += ui.paragraph(detail, x0, y, cw, 16.0, if s["stage"] == "error" { RED } else { MUTED }, 0.0);
         y = (y + 20.0).max(top + h - BAR - 40.0);
-        y += ui.paragraph("连接后从屏幕左右边缘向内滑出菜单 · F8 / Ctrl+Alt+M 菜单 · Ctrl+Alt+Enter 切全屏", x0, y, cw, 14.0, MUTED, 0.5);
+        y += ui.paragraph("连接后从屏幕左右边缘向内滑出菜单 · F8 / Ctrl+Alt+M 菜单", x0, y, cw, 14.0, MUTED, 0.5);
         ui.end_scroll(y + 16.0);
         if picked.is_some() {
             self.notice.clear();

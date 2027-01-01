@@ -6,7 +6,6 @@ use serde_json::Value;
 pub enum Action {
     Close,
     Disconnect,
-    ToggleFullscreen,
     UiScale(u16),
     Touch(bool),
     /// Stream this host screen id instead.
@@ -29,7 +28,7 @@ fn drawer_layout(panel: Rect) -> (Rect, Rect) {
 
 /// The drawer sliding in from the left (`side` < 0) or right edge. Returns how
 /// far it is out (0 = gone, so the caller can stop drawing) and what was picked.
-pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, prefs: &crate::Prefs, fullscreen: bool) -> (f32, Option<Action>) {
+pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, prefs: &crate::Prefs) -> (f32, Option<Action>) {
     let t = ui.tween("drawer", open as u8 as f32, if open { 240.0 } else { 200.0 });
     if t <= 0.0 {
         return (0.0, None);
@@ -126,11 +125,7 @@ pub fn drawer(ui: &mut Ui, open: bool, side: f32, alias: &str, s: &Value, prefs:
     if let Some(percent) = pick {
         action = Some(Action::UiScale(percent));
     }
-    y += used + 24.0;
-    if ui.button("menu/window", Rect::new(x, y, cw, 48.0), crate::window_label(fullscreen), None, Kind::Plain, true) {
-        action = Some(Action::ToggleFullscreen);
-    }
-    ui.end_scroll(y + 64.0);
+    ui.end_scroll(y + used + 24.0);
 
     let half = (cw - 12.0) / 2.0;
     let left = Rect { w: half, ..footer };

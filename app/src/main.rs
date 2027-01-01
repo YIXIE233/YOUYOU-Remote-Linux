@@ -100,13 +100,19 @@ fn app() -> Result<(), String> {
         let end = stream(&mut screen, core.as_ref(), &device, &mut prefs);
         notice = core.as_ref().map(disconnect).unwrap_or_default();
         report_recovery(&end, &notice, &screen.window);
-        match end? {
-            End::Quit => return Ok(()),
-            End::User => {}
-            End::Error(e) if notice.is_empty() => notice = e,
-            End::Error(e) => notice = format!("{notice}。{e}"),
-        }
+        let Some(mode) = lobby_mode(end, &mut notice) else { return Ok(()) };
+        screen.set_fullscreen(mode)?;
     }
+}
+
+fn lobby_mode(end: Result<End, String>, notice: &mut String) -> Option<FullscreenType> {
+    match end.unwrap_or_else(End::Error) {
+        End::Quit => return None,
+        End::User => {}
+        End::Error(e) if notice.is_empty() => *notice = e,
+        End::Error(e) => *notice = format!("{notice}。{e}"),
+    }
+    Some(FullscreenType::Off)
 }
 
 /// The upstream client for the saved account, or None while there is no signing material yet.
@@ -323,19 +329,45 @@ impl Prefs {
     }
 }
 
-fn fullscreen_key(e: &Event) -> bool {
-    use sdl2::keyboard::Mod;
-    matches!(e, Event::KeyDown { scancode: Some(Scancode::Return | Scancode::KpEnter), keymod, .. }
-        if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD))
+struct FullscreenLock {
+    pending_until: Option<Instant>,
+    retries: std::collections::VecDeque<Instant>,
 }
 
-fn window_label(fullscreen: bool) -> &'static str {
-    if fullscreen { "切换窗口" } else { "切换全屏" }
+impl FullscreenLock {
+    const CONFIRM: Duration = Duration::from_millis(500);
+
+    fn requested(now: Instant) -> Self {
+        Self { pending_until: Some(now + Self::CONFIRM), retries: Default::default() }
+    }
+
+    fn rejected() -> End {
+        End::Error("窗口管理器拒绝全屏，已结束本次串流".into())
+    }
+
+    fn needs_relock(&mut self, state: FullscreenType, now: Instant) -> Result<bool, End> {
+        if state != FullscreenType::Off {
+            self.pending_until = None;
+            return Ok(false);
+        }
+        if let Some(deadline) = self.pending_until {
+            return if now < deadline { Ok(false) } else { Err(Self::rejected()) };
+        }
+        // SDL can report Desktop briefly before each rejecting Wayland configure.
+        self.retries.retain(|&at| now.duration_since(at) < Duration::from_secs(10));
+        if self.retries.len() >= 2 {
+            return Err(Self::rejected());
+        }
+        self.retries.push_back(now);
+        self.pending_until = Some(now + Self::CONFIRM);
+        Ok(true)
+    }
 }
 
 fn display_event(e: &Event) -> bool {
     matches!(e, Event::Window {
-        win_event: WindowEvent::DisplayChanged(..) | WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed,
+        win_event: WindowEvent::DisplayChanged(..) | WindowEvent::Resized(..) | WindowEvent::SizeChanged(..)
+            | WindowEvent::Restored | WindowEvent::FocusGained | WindowEvent::Exposed,
         ..
     })
 }
@@ -383,21 +415,20 @@ impl Screen {
         attr.set_context_profile(GLProfile::GLES);
         attr.set_context_version(3, 0);
         attr.set_depth_size(0);
+        let (w, h) = display::initial_size(&video, 0);
         let mut window = video
-            .window("YOUYOU 远程", 1280, 800)
+            .window("YOUYOU 远程", w, h)
             .opengl()
             .allow_highdpi()
             .resizable()
-            .fullscreen_desktop()
             .build()
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
-        // Capture the fullscreen desktop once. A window resize must never change stream presets.
         let (size, drawable) = (window.size(), window.drawable_size());
         let display_index = window.display_index().ok();
         let compositor_scale = ui::compositor_scale(size, drawable);
-        let panel = display::detect(&video, display_index, drawable);
-        let (w, h) = display::minimum_size(size, drawable, panel.density_scale);
+        let panel = display::detect(&video, display_index, compositor_scale);
+        let (w, h) = display::minimum_size(size, drawable, panel.density_scale, (w, h));
         window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
         // but at 120 fps on 120 Hz swap interval 1 holds each picture one more refresh
@@ -450,43 +481,35 @@ impl Screen {
 
     fn refresh_display_metrics(&mut self) -> Result<(), String> {
         let (size, drawable) = (self.window.size(), self.window.drawable_size());
-        if size.0 == 0 || drawable.0 == 0 {
+        if size.0 == 0 || size.1 == 0 || drawable.0 == 0 {
             return Ok(());
         }
-        let index = self.window.display_index().ok();
+        let index = self.window.display_index().ok().or(self.display_index);
+        let initial = display::initial_size(&self.video, index.unwrap_or(0));
         // Fractional scaling may round the drawable by a pixel during a resize.
-        if index == self.display_index
-            && (self.compositor_scale * size.0 as f32 - drawable.0 as f32).abs() <= 1.0
-            && display::minimum_size(size, drawable, self.panel.density_scale) == self.window.minimum_size()
+        let same_scale = index == self.display_index && (self.compositor_scale * size.0 as f32 - drawable.0 as f32).abs() <= 1.0;
+        if self.panel.drm && same_scale
+            && display::minimum_size(size, drawable, self.panel.density_scale, initial) == self.window.minimum_size()
         {
             return Ok(());
         }
-        let scale = ui::compositor_scale(size, drawable);
-        let density = display::window_density(&self.video, index, scale);
-        let (w, h) = display::minimum_size(size, drawable, density);
-        self.window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
-        self.panel.density_scale = density;
+        let scale = if same_scale { self.compositor_scale } else { ui::compositor_scale(size, drawable) };
+        let panel = display::detect(&self.video, index, scale);
+        let (w, h) = display::minimum_size(size, drawable, panel.density_scale, initial);
+        if (w, h) != self.window.minimum_size() {
+            self.window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
+        }
+        self.panel.refresh(panel, index.unwrap_or(0) != self.display_index.unwrap_or(0));
         self.display_index = index;
         self.compositor_scale = scale;
         Ok(())
     }
 
-    fn fullscreen(&self) -> bool {
-        self.window.fullscreen_state() != FullscreenType::Off
-    }
-
-    fn toggle_fullscreen(&mut self) -> Result<bool, String> {
-        let next = if self.fullscreen() { FullscreenType::Off } else { FullscreenType::Desktop };
-        self.window.set_fullscreen(next)?;
-        Ok(self.fullscreen())
-    }
-
-    fn switch_window(&mut self) {
+    fn set_fullscreen(&mut self, mode: FullscreenType) -> Result<(), String> {
         self.ui.cancel_pointer();
-        if let Err(e) = self.toggle_fullscreen() {
-            eprintln!("切换窗口模式失败: {e}");
-        }
+        self.window.set_fullscreen(mode)?;
         self.ui.dirty = true;
+        self.refresh_display_metrics()
     }
 
     fn geometry(&mut self, percent: u16) -> ((u32, u32), (u32, u32)) {
@@ -529,7 +552,10 @@ fn play(path: &Path, fps: f64) -> Result<(), String> {
         thread::sleep(Duration::from_millis(300));
         let _ = sender.push_event(Event::Quit { timestamp: 0 });
     });
-    stream(&mut screen, None, &Value::Null, &mut Prefs::load()).map(|_| ())
+    match stream(&mut screen, None, &Value::Null, &mut Prefs::load())? {
+        End::Error(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// "2560x1600@120" (+ a bitrate cap in Mbps, 0 = the host's own quality
@@ -619,6 +645,20 @@ fn release(core: Option<&Core>, input: &mut input::InputState, clipboard: &mut c
 /// Connects to `device` and shows the stream full screen until it ends. With
 /// `core` None (`play`) it only shows what the decoder produces.
 fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut Prefs) -> Result<End, String> {
+    let mut clipboard = clipboard::Clipboard::from_env();
+    let mut input = input::InputState::default();
+    input.set_desktop_mouse(prefs.touch_mouse());
+    let enter_fullscreen = |screen: &mut Screen, clipboard: &mut clipboard::Clipboard| {
+        clipboard.switching_window();
+        screen.set_fullscreen(FullscreenType::Desktop).map_err(|e| {
+            eprintln!("无法进入全屏：{e}");
+            FullscreenLock::rejected()
+        })
+    };
+    if let Err(end) = enter_fullscreen(screen, &mut clipboard) {
+        return Ok(end);
+    }
+    let mut fullscreen = FullscreenLock::requested(Instant::now());
     let send = |v: Value| {
         if let Some(core) = core {
             let _ = core.command("input", &v);
@@ -632,9 +672,6 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             .map_err(|e| e.to_string())?;
     }
     let alias = device["alias"].as_str().unwrap_or("电脑").to_string();
-    let mut clipboard = clipboard::Clipboard::from_env();
-    let mut input = input::InputState::default();
-    input.set_desktop_mouse(prefs.touch_mouse());
     let mut shown: Option<Frame> = None;
     let mut stats = Stats::default();
     let mut snap = core.map_or(Value::Null, Core::snapshot);
@@ -660,10 +697,6 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             cursor = Some(menu || waiting);
             screen.mouse.show_cursor(menu || waiting);
         }
-        let (mut size, mut drawable) = screen.geometry(prefs.scale());
-        let picture = shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height));
-        let mut view = video::fit(picture, drawable);
-        let (mut fresh, mut pointer, mut pad_moved) = (false, None, false);
         let timeout = match (overlay, screen.ui.dirty, screen.ui.animating) {
             _ if backlog => 0,
             (true, true, _) => 0,
@@ -673,24 +706,37 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
         };
         let first = screen.pump.wait_event_timeout(timeout);
         let events: Vec<Event> = first.into_iter().chain(screen.pump.poll_iter()).collect();
+        if events.iter().any(|event| matches!(event, Event::Quit { .. })) {
+            stats.print(core);
+            return Ok(End::Quit);
+        }
         clipboard.after_pump(|| screen.window.has_input_focus());
+        // SDL has applied all window events in this batch. Check even on an idle tick.
+        match fullscreen.needs_relock(screen.window.fullscreen_state(), Instant::now()) {
+            Err(end) => return Ok(end),
+            Ok(true) => {
+                release(core, &mut input, &mut clipboard);
+                if let Err(end) = enter_fullscreen(screen, &mut clipboard) {
+                    return Ok(end);
+                }
+                (edge, combo, redraw) = (None, (false, false), true);
+            }
+            Ok(false) => {}
+        }
+        let (mut size, mut drawable) = screen.geometry(prefs.scale());
+        let picture = shown.as_ref().map_or((0, 0), |f| (f.0.width, f.0.height));
+        let mut view = video::fit(picture, drawable);
+        let (mut fresh, mut pointer, mut pad_moved) = (false, None, false);
         for event in events {
             if let Some(v) = screen.plug(&event) {
                 send(v);
             }
             let toggle = match &event {
-                Event::Quit { .. } => {
-                    stats.print(core);
-                    return Ok(End::Quit);
-                }
                 Event::User { type_, .. } if *type_ == screen.frame_ready => {
                     fresh = true;
                     continue;
                 }
-                Event::ClipboardUpdate { .. } | Event::Window { win_event: WindowEvent::FocusGained, .. } => {
-                    if matches!(event, Event::Window { .. }) {
-                        clipboard.focus = clipboard::Focus::Active;
-                    }
+                Event::ClipboardUpdate { .. } => {
                     if let Some(core) = core {
                         clipboard.event(core, screen);
                     }
@@ -705,17 +751,14 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     screen.ui.cancel_pointer();
                     continue;
                 }
-                e if fullscreen_key(e) || display_event(e) => {
-                    if fullscreen_key(e) {
-                        if matches!(e, Event::KeyDown { repeat: true, .. }) {
-                            continue;
-                        }
-                        release(core, &mut input, &mut clipboard);
-                        (edge, pad_moved, combo) = (None, false, (false, false));
-                        clipboard.switching_window();
-                        screen.switch_window();
-                    }
+                Event::Window { win_event, .. } if display_event(&event) => {
                     screen.refresh_display_metrics()?;
+                    if *win_event == WindowEvent::FocusGained {
+                        clipboard.focus = clipboard::Focus::Active;
+                        if let Some(core) = core {
+                            clipboard.event(core, screen);
+                        }
+                    }
                     (size, drawable) = screen.geometry(prefs.scale());
                     view = video::fit(picture, drawable);
                     pointer = None;
@@ -916,8 +959,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
             }
             let picked;
-            let fullscreen = screen.fullscreen();
-            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs, fullscreen);
+            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs);
             action = action.or(picked);
             screen.ui.end();
         }
@@ -930,13 +972,6 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 
         match action {
             Some(menu::Action::Close) => (menu, redraw) = (false, true),
-            Some(menu::Action::ToggleFullscreen) => {
-                release(core, &mut input, &mut clipboard);
-                (edge, combo) = (None, (false, false));
-                clipboard.switching_window();
-                screen.switch_window();
-                redraw = true;
-            }
             Some(menu::Action::UiScale(percent)) => {
                 prefs.set_scale(percent);
                 redraw = true;
@@ -972,6 +1007,79 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_fullscreen_confirmation_survives_resize_events() {
+        let start = Instant::now();
+        let mut lock = FullscreenLock::requested(start);
+        let mut check = |state, ms| lock.needs_relock(state, start + Duration::from_millis(ms));
+        assert!(matches!(check(FullscreenType::Off, 200), Ok(false)));
+        assert!(matches!(check(FullscreenType::Desktop, 450), Ok(false)));
+        assert!(matches!(check(FullscreenType::Off, 510), Ok(true)));
+        assert!(matches!(check(FullscreenType::Off, 750), Ok(false)));
+        assert!(matches!(check(FullscreenType::Desktop, 900), Ok(false)));
+        assert!(matches!(check(FullscreenType::True, 1200), Ok(false)));
+    }
+
+    #[test]
+    fn fullscreen_rejection_expires_with_or_without_more_events() {
+        let start = Instant::now();
+        for (relock, resize) in [(false, false), (true, false), (true, true)] {
+            let mut lock = FullscreenLock::requested(start);
+            if relock {
+                assert!(matches!(lock.needs_relock(FullscreenType::Desktop, start), Ok(false)));
+                assert!(matches!(lock.needs_relock(FullscreenType::Off, start), Ok(true)));
+            }
+            if resize {
+                for ms in 1..500 {
+                    assert!(matches!(lock.needs_relock(FullscreenType::Off, start + Duration::from_millis(ms)), Ok(false)));
+                }
+            }
+            assert!(matches!(lock.needs_relock(FullscreenType::Off, start + FullscreenLock::CONFIRM),
+                Err(End::Error(e)) if e == "窗口管理器拒绝全屏，已结束本次串流"));
+        }
+    }
+
+    #[test]
+    fn desktop_confirmations_cannot_reset_the_rolling_relock_budget() {
+        let start = Instant::now();
+        let mut lock = FullscreenLock::requested(start);
+        let mut now = start;
+        for _ in 0..2 {
+            assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+            now += Duration::from_millis(1100);
+            assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Ok(true)));
+        }
+        assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+        now += Duration::from_millis(1100);
+        assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Err(End::Error(_))));
+    }
+
+    #[test]
+    fn relocks_expire_individually_after_ten_seconds() {
+        let start = Instant::now();
+        let mut lock = FullscreenLock::requested(start);
+        for seconds in [0, 1, 10] {
+            let now = start + Duration::from_secs(seconds);
+            assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+            assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Ok(true)));
+        }
+        let now = start + Duration::from_millis(10_999);
+        assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+        assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Err(End::Error(_))));
+    }
+
+    #[test]
+    fn only_returning_to_the_lobby_restores_windowed_mode() {
+        let mut notice = String::from("恢复未确认");
+        assert_eq!(lobby_mode(Ok(End::User), &mut notice), Some(FullscreenType::Off));
+        assert_eq!(lobby_mode(Ok(End::Error("连接已结束".into())), &mut notice), Some(FullscreenType::Off));
+        assert_eq!(notice, "恢复未确认。连接已结束");
+        assert_eq!(lobby_mode(Ok(End::Quit), &mut notice), None);
+        notice.clear();
+        assert_eq!(lobby_mode(Err("连接失败".into()), &mut notice), Some(FullscreenType::Off));
+        assert_eq!(notice, "连接失败");
+    }
+
     #[test]
     fn window_close_routes_recovery_notice_to_warning() {
         let notice = "电脑屏幕恢复未确认，请检查电脑显示";
