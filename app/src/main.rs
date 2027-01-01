@@ -100,13 +100,19 @@ fn app() -> Result<(), String> {
         let end = stream(&mut screen, core.as_ref(), &device, &mut prefs);
         notice = core.as_ref().map(disconnect).unwrap_or_default();
         report_recovery(&end, &notice, &screen.window);
-        match end? {
-            End::Quit => return Ok(()),
-            End::User => {}
-            End::Error(e) if notice.is_empty() => notice = e,
-            End::Error(e) => notice = format!("{notice}。{e}"),
-        }
+        let Some(mode) = lobby_mode(end?, &mut notice) else { return Ok(()) };
+        screen.set_fullscreen(mode)?;
     }
+}
+
+fn lobby_mode(end: End, notice: &mut String) -> Option<FullscreenType> {
+    match end {
+        End::Quit => return None,
+        End::User => {}
+        End::Error(e) if notice.is_empty() => *notice = e,
+        End::Error(e) => *notice = format!("{notice}。{e}"),
+    }
+    Some(FullscreenType::Off)
 }
 
 /// The upstream client for the saved account, or None while there is no signing material yet.
@@ -323,19 +329,15 @@ impl Prefs {
     }
 }
 
-fn fullscreen_key(e: &Event) -> bool {
-    use sdl2::keyboard::Mod;
-    matches!(e, Event::KeyDown { scancode: Some(Scancode::Return | Scancode::KpEnter), keymod, .. }
-        if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD))
-}
-
-fn window_label(fullscreen: bool) -> &'static str {
-    if fullscreen { "切换窗口" } else { "切换全屏" }
+fn needs_relock(event: WindowEvent, state: FullscreenType) -> bool {
+    state == FullscreenType::Off && matches!(event,
+        WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Restored | WindowEvent::FocusGained)
 }
 
 fn display_event(e: &Event) -> bool {
     matches!(e, Event::Window {
-        win_event: WindowEvent::DisplayChanged(..) | WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed,
+        win_event: WindowEvent::DisplayChanged(..) | WindowEvent::Resized(..) | WindowEvent::SizeChanged(..)
+            | WindowEvent::Restored | WindowEvent::FocusGained | WindowEvent::Exposed,
         ..
     })
 }
@@ -383,20 +385,21 @@ impl Screen {
         attr.set_context_profile(GLProfile::GLES);
         attr.set_context_version(3, 0);
         attr.set_depth_size(0);
+        let usable = video.display_usable_bounds(0).or_else(|_| video.display_bounds(0)).ok().map(|r| r.size());
+        let (w, h) = display::lobby_size(usable);
         let mut window = video
-            .window("YOUYOU 远程", 1280, 800)
+            .window("YOUYOU 远程", w, h)
             .opengl()
             .allow_highdpi()
             .resizable()
-            .fullscreen_desktop()
             .build()
             .map_err(|e| e.to_string())?;
         let context = window.gl_create_context()?;
-        // Capture the fullscreen desktop once. A window resize must never change stream presets.
+        // Capture the desktop once. A window resize must never change stream presets.
         let (size, drawable) = (window.size(), window.drawable_size());
         let display_index = window.display_index().ok();
         let compositor_scale = ui::compositor_scale(size, drawable);
-        let panel = display::detect(&video, display_index, drawable);
+        let panel = display::detect(&video, display_index, compositor_scale);
         let (w, h) = display::minimum_size(size, drawable, panel.density_scale);
         window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
@@ -462,7 +465,7 @@ impl Screen {
             return Ok(());
         }
         let scale = ui::compositor_scale(size, drawable);
-        let density = display::window_density(&self.video, index, scale);
+        let density = display::detect(&self.video, index, scale).density_scale;
         let (w, h) = display::minimum_size(size, drawable, density);
         self.window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
         self.panel.density_scale = density;
@@ -471,22 +474,11 @@ impl Screen {
         Ok(())
     }
 
-    fn fullscreen(&self) -> bool {
-        self.window.fullscreen_state() != FullscreenType::Off
-    }
-
-    fn toggle_fullscreen(&mut self) -> Result<bool, String> {
-        let next = if self.fullscreen() { FullscreenType::Off } else { FullscreenType::Desktop };
-        self.window.set_fullscreen(next)?;
-        Ok(self.fullscreen())
-    }
-
-    fn switch_window(&mut self) {
+    fn set_fullscreen(&mut self, mode: FullscreenType) -> Result<(), String> {
         self.ui.cancel_pointer();
-        if let Err(e) = self.toggle_fullscreen() {
-            eprintln!("切换窗口模式失败: {e}");
-        }
+        self.window.set_fullscreen(mode)?;
         self.ui.dirty = true;
+        self.refresh_display_metrics()
     }
 
     fn geometry(&mut self, percent: u16) -> ((u32, u32), (u32, u32)) {
@@ -529,7 +521,10 @@ fn play(path: &Path, fps: f64) -> Result<(), String> {
         thread::sleep(Duration::from_millis(300));
         let _ = sender.push_event(Event::Quit { timestamp: 0 });
     });
-    stream(&mut screen, None, &Value::Null, &mut Prefs::load()).map(|_| ())
+    match stream(&mut screen, None, &Value::Null, &mut Prefs::load())? {
+        End::Error(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// "2560x1600@120" (+ a bitrate cap in Mbps, 0 = the host's own quality
@@ -619,6 +614,17 @@ fn release(core: Option<&Core>, input: &mut input::InputState, clipboard: &mut c
 /// Connects to `device` and shows the stream full screen until it ends. With
 /// `core` None (`play`) it only shows what the decoder produces.
 fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut Prefs) -> Result<End, String> {
+    let mut clipboard = clipboard::Clipboard::from_env();
+    let mut input = input::InputState::default();
+    input.set_desktop_mouse(prefs.touch_mouse());
+    let enter_fullscreen = |screen: &mut Screen, input: &mut input::InputState, clipboard: &mut clipboard::Clipboard| {
+        release(core, input, clipboard);
+        clipboard.switching_window();
+        screen.set_fullscreen(FullscreenType::Desktop).map_err(|e| End::Error(format!("无法进入全屏：{e}")))
+    };
+    if let Err(end) = enter_fullscreen(screen, &mut input, &mut clipboard) {
+        return Ok(end);
+    }
     let send = |v: Value| {
         if let Some(core) = core {
             let _ = core.command("input", &v);
@@ -632,9 +638,6 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
             .map_err(|e| e.to_string())?;
     }
     let alias = device["alias"].as_str().unwrap_or("电脑").to_string();
-    let mut clipboard = clipboard::Clipboard::from_env();
-    let mut input = input::InputState::default();
-    input.set_desktop_mouse(prefs.touch_mouse());
     let mut shown: Option<Frame> = None;
     let mut stats = Stats::default();
     let mut snap = core.map_or(Value::Null, Core::snapshot);
@@ -687,10 +690,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     fresh = true;
                     continue;
                 }
-                Event::ClipboardUpdate { .. } | Event::Window { win_event: WindowEvent::FocusGained, .. } => {
-                    if matches!(event, Event::Window { .. }) {
-                        clipboard.focus = clipboard::Focus::Active;
-                    }
+                Event::ClipboardUpdate { .. } => {
                     if let Some(core) = core {
                         clipboard.event(core, screen);
                     }
@@ -705,17 +705,22 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                     screen.ui.cancel_pointer();
                     continue;
                 }
-                e if fullscreen_key(e) || display_event(e) => {
-                    if fullscreen_key(e) {
-                        if matches!(e, Event::KeyDown { repeat: true, .. }) {
-                            continue;
+                Event::Window { win_event, .. } if display_event(&event) => {
+                    if needs_relock(*win_event, screen.window.fullscreen_state()) {
+                        // A rejected request ends this session instead of retrying on every resize.
+                        if let Err(end) = enter_fullscreen(screen, &mut input, &mut clipboard) {
+                            return Ok(end);
                         }
-                        release(core, &mut input, &mut clipboard);
                         (edge, pad_moved, combo) = (None, false, (false, false));
-                        clipboard.switching_window();
-                        screen.switch_window();
+                    } else {
+                        screen.refresh_display_metrics()?;
                     }
-                    screen.refresh_display_metrics()?;
+                    if *win_event == WindowEvent::FocusGained {
+                        clipboard.focus = clipboard::Focus::Active;
+                        if let Some(core) = core {
+                            clipboard.event(core, screen);
+                        }
+                    }
                     (size, drawable) = screen.geometry(prefs.scale());
                     view = video::fit(picture, drawable);
                     pointer = None;
@@ -916,8 +921,7 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
                 }
             }
             let picked;
-            let fullscreen = screen.fullscreen();
-            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs, fullscreen);
+            (drawer, picked) = menu::drawer(&mut screen.ui, menu, side, &alias, &snap, prefs);
             action = action.or(picked);
             screen.ui.end();
         }
@@ -930,13 +934,6 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 
         match action {
             Some(menu::Action::Close) => (menu, redraw) = (false, true),
-            Some(menu::Action::ToggleFullscreen) => {
-                release(core, &mut input, &mut clipboard);
-                (edge, combo) = (None, (false, false));
-                clipboard.switching_window();
-                screen.switch_window();
-                redraw = true;
-            }
             Some(menu::Action::UiScale(percent)) => {
                 prefs.set_scale(percent);
                 redraw = true;
@@ -972,6 +969,27 @@ fn stream(screen: &mut Screen, core: Option<&Core>, device: &Value, prefs: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_relocks_only_after_leaving_fullscreen() {
+        for event in [WindowEvent::Resized(800, 600), WindowEvent::SizeChanged(800, 600), WindowEvent::Restored, WindowEvent::FocusGained] {
+            assert!(display_event(&Event::Window { timestamp: 0, window_id: 1, win_event: event }));
+            assert!(needs_relock(event, FullscreenType::Off));
+            assert!(!needs_relock(event, FullscreenType::Desktop));
+            assert!(!needs_relock(event, FullscreenType::True));
+        }
+        assert!(!needs_relock(WindowEvent::FocusLost, FullscreenType::Off));
+        assert!(!needs_relock(WindowEvent::Minimized, FullscreenType::Off));
+    }
+
+    #[test]
+    fn only_returning_to_the_lobby_restores_windowed_mode() {
+        let mut notice = String::from("恢复未确认");
+        assert_eq!(lobby_mode(End::User, &mut notice), Some(FullscreenType::Off));
+        assert_eq!(lobby_mode(End::Error("连接已结束".into()), &mut notice), Some(FullscreenType::Off));
+        assert_eq!(notice, "恢复未确认。连接已结束");
+        assert_eq!(lobby_mode(End::Quit, &mut notice), None);
+    }
+
     #[test]
     fn window_close_routes_recovery_notice_to_warning() {
         let notice = "电脑屏幕恢复未确认，请检查电脑显示";
