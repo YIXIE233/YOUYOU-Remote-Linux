@@ -180,7 +180,10 @@ fn display_density(video: &VideoSubsystem, index: Option<i32>, edid: Option<f32>
 pub fn minimum_size(window: Size, drawable: Size, density: f32, initial: Size) -> Size {
     // Keep the pinned controls visible at the largest UI scale.
     let (_, unit, _) = crate::ui::metrics(window, drawable, density, 150);
-    (initial.0.min((360.0 / unit).ceil() as u32), initial.1.min((240.0 / unit).ceil() as u32))
+    (
+        window.0.min(initial.0).min((360.0 / unit).ceil() as u32),
+        window.1.min(initial.1).min((240.0 / unit).ceil() as u32),
+    )
 }
 
 #[cfg(test)]
@@ -217,6 +220,13 @@ mod tests {
         assert!(min.0 <= initial.0 && initial.0 + 16 <= usable.0);
         assert!(min.1 <= initial.1 && initial.1 + 40 <= usable.1);
         assert_eq!(lobby_size(Some((480, 320))), (464, 280));
+    }
+
+    #[test]
+    fn density_refresh_caps_each_minimum_at_the_window_and_lobby_target() {
+        let initial = lobby_size(Some((1024, 600)));
+        let window = (640, 540);
+        assert_eq!(minimum_size(window, window, 2.0, initial), (640, 492));
     }
 
     #[test]

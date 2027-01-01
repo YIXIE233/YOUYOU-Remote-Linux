@@ -346,8 +346,6 @@ impl FullscreenLock {
     }
 
     fn needs_relock(&mut self, state: FullscreenType, now: Instant) -> Result<bool, End> {
-        // SDL can report Desktop briefly before each rejecting Wayland configure.
-        self.retries.retain(|&at| now.duration_since(at) < Duration::from_secs(2));
         if state != FullscreenType::Off {
             self.pending_until = None;
             return Ok(false);
@@ -355,6 +353,8 @@ impl FullscreenLock {
         if let Some(deadline) = self.pending_until {
             return if now < deadline { Ok(false) } else { Err(Self::rejected()) };
         }
+        // SDL can report Desktop briefly before each rejecting Wayland configure.
+        self.retries.retain(|&at| now.duration_since(at) < Duration::from_secs(10));
         if self.retries.len() >= 2 {
             return Err(Self::rejected());
         }
@@ -428,8 +428,7 @@ impl Screen {
         let display_index = window.display_index().ok();
         let compositor_scale = ui::compositor_scale(size, drawable);
         let panel = display::detect(&video, display_index, compositor_scale);
-        let initial = (w.min(size.0), h.min(size.1));
-        let (w, h) = display::minimum_size(size, drawable, panel.density_scale, initial);
+        let (w, h) = display::minimum_size(size, drawable, panel.density_scale, (w, h));
         window.set_minimum_size(w, h).map_err(|e| e.to_string())?;
         // Without the pacer, off by default: KWin still flips on vblank (no tearing),
         // but at 120 fps on 120 Hz swap interval 1 holds each picture one more refresh
@@ -482,7 +481,7 @@ impl Screen {
 
     fn refresh_display_metrics(&mut self) -> Result<(), String> {
         let (size, drawable) = (self.window.size(), self.window.drawable_size());
-        if size.0 == 0 || drawable.0 == 0 {
+        if size.0 == 0 || size.1 == 0 || drawable.0 == 0 {
             return Ok(());
         }
         let index = self.window.display_index().ok().or(self.display_index);
@@ -1041,15 +1040,30 @@ mod tests {
     }
 
     #[test]
-    fn transient_desktop_flags_cannot_reset_the_relock_budget() {
+    fn desktop_confirmations_cannot_reset_the_rolling_relock_budget() {
         let start = Instant::now();
         let mut lock = FullscreenLock::requested(start);
-        for ms in [0, 100, 2200, 2300] {
-            let now = start + Duration::from_millis(ms);
+        let mut now = start;
+        for _ in 0..2 {
+            assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+            now += Duration::from_millis(1100);
+            assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Ok(true)));
+        }
+        assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
+        now += Duration::from_millis(1100);
+        assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Err(End::Error(_))));
+    }
+
+    #[test]
+    fn relocks_expire_individually_after_ten_seconds() {
+        let start = Instant::now();
+        let mut lock = FullscreenLock::requested(start);
+        for seconds in [0, 1, 10] {
+            let now = start + Duration::from_secs(seconds);
             assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
             assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Ok(true)));
         }
-        let now = start + Duration::from_millis(2400);
+        let now = start + Duration::from_millis(10_999);
         assert!(matches!(lock.needs_relock(FullscreenType::Desktop, now), Ok(false)));
         assert!(matches!(lock.needs_relock(FullscreenType::Off, now), Err(End::Error(_))));
     }
