@@ -1,4 +1,4 @@
-//! Capture the desktop mode once for presets. UI density follows the window.
+//! Derive stream presets from the output. UI density follows the window.
 use sdl2::VideoSubsystem;
 use std::{fs, path::Path};
 
@@ -8,13 +8,32 @@ const VALID_PPI: std::ops::RangeInclusive<f32> = 72.0..=600.0;
 pub struct Panel {
     pub size: Size,
     pub density_scale: f32,
+    pub drm: bool,
 }
 
-pub fn lobby_size(usable: Option<Size>) -> Size {
+impl Panel {
+    pub fn refresh(&mut self, next: Panel, changed_output: bool) {
+        self.density_scale = next.density_scale;
+        // A late scale can improve an estimate. A resize on the same output cannot shrink a preset.
+        let (w, h) = oriented(next.size, self.size);
+        if changed_output || ((next.drm || !self.drm) && next.size.0 >= w && next.size.1 >= h) {
+            *self = next;
+        }
+    }
+}
+
+pub fn initial_size(video: &VideoSubsystem, index: i32) -> Size {
+    lobby_size(video.display_usable_bounds(index).or_else(|_| video.display_bounds(index)).ok().map(|r| r.size()))
+}
+
+fn lobby_size(usable: Option<Size>) -> Size {
     let fallback = (1040, 660);
-    let (w, h) = usable.map_or(fallback, |(w, h)| (w * 82 / 100, h * 82 / 100));
-    let (mw, mh) = minimum_size(fallback, fallback, 1.0);
-    (w.clamp(mw, 1120), h.clamp(mh, 700))
+    let Some((w, h)) = usable else { return fallback };
+    let (mw, mh) = minimum_size(fallback, fallback, 1.0, fallback);
+    (
+        (w * 82 / 100).clamp(mw, 1120).min(w.saturating_sub(16).max(1)),
+        (h * 82 / 100).clamp(mh, 700).min(h.saturating_sub(40).max(1)),
+    )
 }
 
 fn oriented((w, h): Size, (mut x, mut y): Size) -> Size {
@@ -143,13 +162,14 @@ pub fn detect(video: &VideoSubsystem, index: Option<i32>, compositor: f32) -> Pa
     let current = video.current_display_mode(i).ok().and_then(mode_size);
     let bounds = video.display_bounds(i).ok().map(|r| r.size()).or(desktop).or(current).unwrap_or_default();
     let (target, scale) = desktop_target(desktop.or(current).unwrap_or(bounds), bounds, compositor);
-    let (size, edid) = drm_panel(Path::new("/sys/class/drm"), target, scale).unwrap_or_else(|| {
+    let drm = drm_panel(Path::new("/sys/class/drm"), target, scale);
+    let (size, edid) = drm.unwrap_or_else(|| {
         // Wayland may list a physical mode separately from the logical desktop.
         let others = (0..video.num_display_modes(i).unwrap_or(0)).filter_map(|n| video.display_mode(i, n).ok().and_then(mode_size));
         let modes = desktop.into_iter().chain(current).chain(others);
         (sdl_size(desktop_pixels(target, scale), modes), None)
     });
-    Panel { size, density_scale: display_density(video, index, edid) }
+    Panel { size, density_scale: display_density(video, index, edid), drm: drm.is_some() }
 }
 
 fn display_density(video: &VideoSubsystem, index: Option<i32>, edid: Option<f32>) -> f32 {
@@ -157,10 +177,10 @@ fn display_density(video: &VideoSubsystem, index: Option<i32>, edid: Option<f32>
     density_scale(std::env::var("YY_PANEL_PPI").ok().as_deref(), edid, dpi)
 }
 
-pub fn minimum_size(window: Size, drawable: Size, density: f32) -> Size {
+pub fn minimum_size(window: Size, drawable: Size, density: f32, initial: Size) -> Size {
     // Keep the pinned controls visible at the largest UI scale.
     let (_, unit, _) = crate::ui::metrics(window, drawable, density, 150);
-    ((360.0 / unit).ceil() as u32, (240.0 / unit).ceil() as u32)
+    (initial.0.min((360.0 / unit).ceil() as u32), initial.1.min((240.0 / unit).ceil() as u32))
 }
 
 #[cfg(test)]
@@ -187,6 +207,40 @@ mod tests {
         assert_eq!(lobby_size(Some((600, 400))), (540, 360));
         assert_eq!(lobby_size(Some((3840, 2160))), (1120, 700));
         assert_eq!(lobby_size(None), (1040, 660));
+    }
+
+    #[test]
+    fn high_density_minimum_fits_a_small_unscaled_desktop() {
+        let usable = (1024, 600);
+        let initial = lobby_size(Some(usable));
+        let min = minimum_size(initial, initial, density_scale(None, Some(320.0), None), initial);
+        assert!(min.0 <= initial.0 && initial.0 + 16 <= usable.0);
+        assert!(min.1 <= initial.1 && initial.1 + 40 <= usable.1);
+        assert_eq!(lobby_size(Some((480, 320))), (464, 280));
+    }
+
+    #[test]
+    fn late_fractional_scale_upgrades_the_logical_desktop_estimate() {
+        let desktop = (1308, 818);
+        let native = (2944, 1840);
+        let estimate = |scale| Panel {
+            size: sdl_size(desktop_pixels(desktop, scale), [desktop, native].into_iter()),
+            density_scale: 1.0,
+            drm: false,
+        };
+        let mut panel = estimate(1.0);
+        assert_eq!(panel.size, desktop);
+        panel.refresh(estimate(2.25), false);
+        assert_eq!(panel.size, native);
+        panel.refresh(estimate(1.0), false);
+        assert_eq!(panel.size, native);
+        panel.refresh(Panel { drm: true, ..estimate(2.25) }, false);
+        panel.refresh(Panel { drm: true, ..estimate(1.0) }, false);
+        assert_eq!(panel.size, native);
+        panel.refresh(estimate(3.0), false);
+        assert_eq!(panel.size, native);
+        panel.refresh(estimate(1.0), true);
+        assert_eq!(panel.size, desktop);
     }
 
     #[test]
@@ -290,14 +344,14 @@ mod tests {
         let window = (1280, 800);
         let tablet = density_scale(None, Some(320.0), None);
         let external = density_scale(None, None, Some(96.0));
-        let before = minimum_size(window, (2560, 1600), tablet);
-        let after = minimum_size(window, window, external);
+        let before = minimum_size(window, (2560, 1600), tablet, window);
+        let after = minimum_size(window, window, external, window);
         assert_eq!(before, (540, 360));
         assert_eq!(after, (540, 360));
         let (_, _, (w, h)) = crate::ui::metrics(after, after, external, 150);
         assert!(w >= 360.0 && h >= 240.0);
         // A scale-only change to 1x on the tablet needs a larger minimum.
-        assert_eq!(minimum_size(window, window, tablet), (1080, 720));
+        assert_eq!(minimum_size(window, window, tablet, window), (1080, 720));
     }
 
     #[test]
